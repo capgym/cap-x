@@ -44,21 +44,20 @@ class EvalFinder(MetaPathFinder):
         return spec
 
 
-_FRONT_CAMERA_CAPTION = (
-    "This image comes from robot0_robotview, the fixed camera facing TRON2 from the front. "
-    "The robot's left shoulder appears on the viewer's right."
-)
-
-
-def label_front_camera_image(env, prompt: list[dict], image_url: str | None) -> None:
-    """Caption the main RGB image when it comes from the front-facing TRON2 camera."""
-    if image_url is None or getattr(env.low_level_env, "save_camera_name", None) != "robot0_robotview":
+def label_onboard_images(prompt: list[dict], image_url: str | None, wrist_url: str | None = None) -> None:
+    """Label the chest image and attach the current RGB wrist view for M2 feedback."""
+    if image_url is None:
         return
     content = prompt[-1]["content"]
     for index in range(len(content) - 1, -1, -1):
         part = content[index]
         if part["type"] == "image_url" and part["image_url"]["url"] == image_url:
-            content.insert(index, {"type": "text", "text": _FRONT_CAMERA_CAPTION})
+            content.insert(index, {"type": "text", "text": "RGB view from TRON2's chest camera."})
+            if wrist_url is not None:
+                content[index + 2:index + 2] = [
+                    {"type": "text", "text": "RGB view from TRON2's left wrist camera."},
+                    {"type": "image_url", "image_url": {"url": wrist_url}},
+                ]
             return
 
 
@@ -164,18 +163,19 @@ def install() -> None:
             ("signal.alarm(1000)", f"signal.alarm({trial})", 1),
             ("from PIL import Image\n",
              "from PIL import Image\n\nfrom model_feedback import compact_servoj_feedback\n"
-             "from runtime_overrides import label_front_camera_image\n", 1),
+             "from runtime_overrides import label_onboard_images\n", 1),
             ('        if initial_wrist_base64 is not None:\n            obs["full_prompt"][-1]["content"].append(',
-             '        label_front_camera_image(env, obs["full_prompt"], initial_base64)\n'
+             '        label_onboard_images(obs["full_prompt"], initial_base64)\n'
              '        if initial_wrist_base64 is not None:\n            obs["full_prompt"][-1]["content"].append(', 1),
             ('    # Query model\n    multiturn_ensemble_entry = None',
-             '    label_front_camera_image(env, decision_prompt, visual_feedback_base64)\n\n'
+             '    wrist_url = wrist_base64_history[-1] if use_wrist and wrist_base64_history else None\n'
+             '    label_onboard_images(decision_prompt, visual_feedback_base64, wrist_url)\n\n'
              '    # Query model\n    multiturn_ensemble_entry = None', 1),
             ('        console_stdout=info_step["stdout"],\n        console_stderr=info_step["stderr"],',
              '        console_stdout=compact_servoj_feedback(info_step["stdout"]),\n'
              '        console_stderr=compact_servoj_feedback(info_step["stderr"]),', 1),
             ('    task_description = copy.deepcopy(obs["full_prompt"][-1]["content"][0]["text"])',
-             '    task_description = "Lift the red cube at least 10 cm with the left arm."', 1),
+             '    task_description = env.task_goal', 1),
             (_INITIAL_RESULT_ANCHOR, _INITIAL_RESULT, 1),
             ("    # --- 3. Initial code generation ---", "    initial_unavailable = None\n    # --- 3. Initial code generation ---", 1),
             ("raw_code, reasoning, ensemble_data = _query_initial_code(args, config, obs)",

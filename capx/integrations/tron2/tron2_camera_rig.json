@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "calibration_status": "Provisional simulation parameters. Poses are parent-body local in meters and URDF roll-pitch-yaw radians. Camera link convention is +X forward, +Y left and +Z up. Vertical fields of view are simulation values.",
+  "near_clip_m": 0.025,
+  "housing_box_format": "Optional wrist-only object with center_m, rpy_rad and halfsize_m in the parent-body frame. Leave null until dimensions and mount pose are measured.",
+  "cameras": {
+    "chest_d435": {
+      "parent_body": "base_Link",
+      "xyz_m": [0.1168, 0.01759, -0.00409],
+      "rpy_rad": [0, 0.7330382858376184, 0],
+      "fovy_deg": 58.0,
+      "phase": "policy",
+      "modalities": ["rgb", "depth"],
+      "source": "DACH_TRON2A grasper URDF nominal D435 translation plus a provisional 20 mm forward stand-off to clear the torso mesh. Retains the prior simulation view direction of 42 degrees forward and down."
+    },
+    "wrist_left": {
+      "parent_body": "wrist_roll_L_Link",
+      "xyz_m": [0.066400, -0.001200, -0.097900],
+      "rpy_rad": [1.781790, 1.451946, -2.929144],
+      "fovy_deg": 66.0,
+      "phase": "policy",
+      "modalities": ["rgb"],
+      "housing_box": null,
+      "source": "DACH_TRON2A grasper URDF nominal left_camera pose, provisionally interpreting camera-link +X as optical forward and +Z as optical up."
+    },
+    "head": {
+      "parent_body": "head_pitch_Link",
+      "xyz_m": [0.058, -0.0308, 0.0408],
+      "rpy_rad": [0, 0, 0],
+      "fovy_deg": 46.82,
+      "phase": "provisioned",
+      "modalities": ["rgb", "depth"],
+      "source": "Legacy DACH_TRON2A Gazebo xacro D435 fixed mount and simulated horizontal FOV converted at 640 by 480."
+    },
+    "wrist_right": {
+      "parent_body": "wrist_roll_R_Link",
+      "xyz_m": [0.066400, -0.001200, -0.097900],
+      "rpy_rad": [1.781790, 1.451946, -2.929144],
+      "fovy_deg": 66.0,
+      "phase": "provisioned",
+      "modalities": ["rgb"],
+      "housing_box": null,
+      "source": "DACH_TRON2A grasper URDF nominal right_camera pose, provisionally interpreting camera-link +X as optical forward and +Z as optical up."
+    }
+  }
+}

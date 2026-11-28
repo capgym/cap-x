@@ -16,7 +16,7 @@ from .servoj import move_left_servoj_path
 
 
 class Tron2ServoJContactStop(RuntimeError):
-    """End the current code block after an unexpected table contact."""
+    """End the current code block when the active contact guard stops motion."""
 
 
 def get_left_motion_backend() -> str:
@@ -60,50 +60,55 @@ class Tron2LeftMotionApi(ApiBase):
     def _move_left_checked(
         self, stage: str, target: np.ndarray, quat: np.ndarray, rotation: np.ndarray, duration_sec: float, backend: str,
     ) -> bool:
-        with self._env.motion_feedback(stage):
-            if backend == "movep":
-                result = self._env.move_arms_pose(
-                    left_pos=target, left_quat_wxyz=quat, duration_sec=duration_sec, stage=stage,
-                    report_motion_rejection=True,
-                )
-                sent = result.get("result") == "success"
+        if backend == "movep":
+            result = self._env.move_arms_pose(
+                left_pos=target, left_quat_wxyz=quat, duration_sec=duration_sec, stage=stage,
+                report_motion_rejection=True,
+            )
+            sent = result.get("result") == "success"
+        else:
+            path, reason = plan_left_tcp_motion(self._env, target, rotation)
+            if path is None:
+                print(f"[{self._motion_log_name}] WARNING: {stage} local planning rejected: {reason}", file=sys.stderr)
+                self._env.record_rejected_motion()
+                self._verify_left_tcp(target, quat, stage, backend)
+                return False
+            if backend == "servoj":
+                stream = move_left_servoj_path(self._env, path, duration_sec)
+                print(f"[{self._motion_log_name}] SERVOJ_STREAM stage={stage} {json.dumps(stream, ensure_ascii=False)}")
+                contact = stream["contact_stop"]
+                if contact is not None:
+                    trigger = contact["trigger"]
+                    after = contact["after"]
+                    feedback = {
+                        "stage": stage,
+                        "phase": contact["detected_during"],
+                        "source": trigger["source"],
+                        "trigger_tcp_base_m": trigger.get("tcp_base_m"),
+                        "current_tcp_base_m": after.get("tcp_base_m"),
+                        "target_tcp_base_m": target.tolist(),
+                        "hold_sent": contact["hold_sent"],
+                        "hold_sent_monotonic_s": contact["hold_sent_monotonic_s"],
+                        "hold_target_q16_rad": contact["hold_target_q16_rad"],
+                        "motor_target_matched": contact["motor_target_matched"],
+                        "motor_target_matched_monotonic_s": contact["motor_target_matched_monotonic_s"],
+                        "hold_verified": contact["hold_verified"],
+                        "stationary": after.get("stationary", False),
+                        "notifications": stream["notifications"] + contact["hold_notifications"],
+                        "transport_error": contact["hold_transport_error"] or stream["error"],
+                        "hold_feedback_error": contact["hold_feedback_error"],
+                        "observer_state": trigger.get("state"),
+                        "observer_edge": trigger.get("edge"),
+                        "estimated_left_force_n": trigger.get("left_force_n"),
+                        "observer_released": after.get("observer_released"),
+                        "observer_error": trigger.get("observer_error") or after.get("observer_error"),
+                    }
+                    print(f"[{self._motion_log_name}] STOPPED_ON_CONTACT {json.dumps(feedback)}", file=sys.stderr)
+                    raise Tron2ServoJContactStop(f"{stage}: left-arm motion aborted")
+                sent = stream["dispatch_completed"]
             else:
-                path, reason = plan_left_tcp_motion(self._env, target, rotation)
-                if path is None:
-                    print(f"[{self._motion_log_name}] WARNING: {stage} local planning rejected: {reason}", file=sys.stderr)
-                    self._env.record_rejected_motion()
-                    self._verify_left_tcp(target, quat, stage, backend)
-                    return False
-                if backend == "servoj":
-                    stream = move_left_servoj_path(self._env, path, duration_sec)
-                    print(f"[{self._motion_log_name}] SERVOJ_STREAM stage={stage} {json.dumps(stream, ensure_ascii=False)}")
-                    contact = stream["contact_stop"]
-                    if contact is not None:
-                        trigger = contact["trigger"]
-                        after = contact["after"]
-                        feedback = {
-                            "stage": stage,
-                            "phase": contact["detected_during"],
-                            "link": trigger["link"],
-                            "trigger_force_n": trigger["normal_force_n"],
-                            "normal_force_world_n": trigger["normal_force_world_n"],
-                            "trigger_tcp_base_m": trigger["tcp_base_m"],
-                            "current_tcp_base_m": after["tcp_base_m"],
-                            "target_tcp_base_m": target.tolist(),
-                            "hold_sent": contact["hold_sent"],
-                            "motor_target_matched": contact["motor_target_matched"],
-                            "remaining_table_force_n": after.get("total_normal_force_n"),
-                            "unloaded": after.get("unloaded", False),
-                            "stationary": after.get("stationary", False),
-                            "notifications": stream["notifications"] + contact["hold_notifications"],
-                            "transport_error": contact["hold_transport_error"] or stream["error"],
-                        }
-                        print(f"[{self._motion_log_name}] STOPPED_ON_CONTACT {json.dumps(feedback)}", file=sys.stderr)
-                        raise Tron2ServoJContactStop(f"{stage}: left-arm motion interrupted by table contact")
-                    sent = stream["dispatch_completed"]
-                else:
-                    sent = self._env.move_left_joint_path(path, duration_sec)
-            reached = self._verify_left_tcp(target, quat, stage, backend)
+                sent = self._env.move_left_joint_path(path, duration_sec)
+        reached = self._verify_left_tcp(target, quat, stage, backend)
         if not sent:
             print(f"[{self._motion_log_name}] WARNING: {stage} {backend} execution did not complete.",
                   file=sys.stderr)
@@ -137,7 +142,7 @@ class Tron2LeftMotionApi(ApiBase):
             or a missed endpoint, returns False and leaves the arm at its resulting pose.
 
         Raises:
-            Tron2ServoJContactStop: A loaded table contact interrupted the simulated move.
+            Tron2ServoJContactStop: The contact guard interrupted the move.
         """
         backend = get_left_motion_backend()
         target = np.asarray(pos, dtype=float).reshape(3)

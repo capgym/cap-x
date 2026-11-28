@@ -43,6 +43,7 @@ class Tron2Episode:
     attempt: Path | None
     cursor_key: str
     mode: str = "live"
+    task: str | None = None
 
     @property
     def selection(self):
@@ -51,7 +52,8 @@ class Tron2Episode:
     @property
     def name(self):
         variant = f" {self.variant}" if self.variant else ""
-        return f"TRON2{variant} {self.tier} · seed {self.seed} · {self.run_id}"
+        task = " · 叠方块" if self.task == "cube-stack" else ""
+        return f"TRON2{variant} {self.tier}{task} · seed {self.seed} · {self.run_id}"
 
     def metadata(self):
         return {"id": self.selection, "name": self.name, "mode": self.mode, "state": self.state}
@@ -67,6 +69,8 @@ def manifest_episodes(run_id):
     rows = manifest.get("episodes")
     if not isinstance(rows, list):
         return
+    settings = manifest.get("settings")
+    task = settings.get("task") if isinstance(settings, dict) else None
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -89,7 +93,7 @@ def manifest_episodes(run_id):
                     attempt, cursor_key = target, part.as_posix()
         variant = row.get("variant")
         yield Tron2Episode(run_id, episode_id, tier, seed, variant if isinstance(variant, str) else "",
-                           state, attempt, cursor_key)
+                           state, attempt, cursor_key, task=task if isinstance(task, str) else None)
 
 
 def archive_episodes(run_id):

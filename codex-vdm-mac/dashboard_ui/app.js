@@ -528,8 +528,16 @@ function updateSummary(summary, values, log) {
   const tags = [];
   if (metrics) tags.push("平均奖励 " + metrics[2], "完成 " + metrics[3] + (trials ? "/" + trials[1] : ""));
   if (seconds) tags.push("耗时 " + Math.round(Number(seconds[1])) + " 秒");
-  if (typeof values?.task_completed === "boolean") tags.push(values.task_completed ? "任务完成" : "任务未完成");
-  if (Number.isFinite(values?.final_lift_cm)) tags.push("抬升 " + values.final_lift_cm.toFixed(2) + " cm");
+  const cubeStack = values?.task === "cube-stack" || typeof values?.cube_placed === "boolean"
+    || Number.isFinite(values?.placement_error_mm);
+  if (cubeStack) {
+    const placed = values.cube_placed ?? values.task_completed;
+    tags.push(typeof placed === "boolean" ? (placed ? "叠放达标" : "叠放未达标") : "叠方块");
+    if (Number.isFinite(values.placement_error_mm)) tags.push("中心偏差 " + values.placement_error_mm.toFixed(1) + " mm");
+  } else {
+    if (typeof values?.task_completed === "boolean") tags.push(values.task_completed ? "任务完成" : "任务未完成");
+    if (Number.isFinite(values?.final_lift_cm)) tags.push("抬升 " + values.final_lift_cm.toFixed(2) + " cm");
+  }
   if (Number.isFinite(values?.table_peak_normal_n)) tags.push("碰桌峰值 " + values.table_peak_normal_n.toFixed(1) + " N");
   if (!seconds && Number.isFinite(values?.episode_wall_sec)) tags.push("耗时 " + Math.round(values.episode_wall_sec) + " 秒");
   el("run-summary").textContent = tags.join(" · ");

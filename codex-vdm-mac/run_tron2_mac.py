@@ -3,15 +3,16 @@
 
 import argparse
 import base64
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from datetime import datetime
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from threading import Event, Lock
 import time
 from urllib.error import URLError
 from urllib.parse import quote
@@ -29,13 +31,14 @@ from tron2_paths import TRON2_REPO
 
 
 HERE = Path(__file__).resolve().parent
-BUNDLE = HERE / "tron2_runner"
+RUNNER = HERE / "tron2_runner"
 RUNS = TRON2_REPO / "outputs" / "tron2_dashboard_runs"
 MODEL = "Qwen/Qwen3.8-27B"
 VDM_MODEL = "openai/codex-cli-vdm"
 BUNDLED_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 EVENT_PREFIX = "CAPX_EVENT\t"
 CONDITIONS = tuple(f"{variant}:{tier}" for variant in ("v1", "v2") for tier in ("M1", "M2", "M3"))
+TASKS = ("cube-lift", "cube-stack")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 HTTP = build_opener(ProxyHandler({}))
 
@@ -182,7 +185,7 @@ def open_vdm(stack, sim, root, cli):
 
 
 def stop_owned_a800(a800, owned):
-    with (BUNDLE / "stop_a800.py").open("rb") as script:
+    with (RUNNER / "stop_a800.py").open("rb") as script:
         result = subprocess.run(a800.command(["python3", "-", *owned]), stdin=script)
     if result.returncode:
         print(f"A800 cleanup returned {result.returncode}. Owned run directory {owned[0]}", file=sys.stderr)
@@ -195,7 +198,7 @@ def open_model(stack, sim, a800, args, root):
         command = ["bash", "-s", "--", args.a800_gpu]
         if args.a800_base is not None:
             command.append(args.a800_base)
-        with (BUNDLE / "start_a800.sh").open("rb") as script:
+        with (RUNNER / "start_a800.sh").open("rb") as script:
             result = a800.run(*command, stdin=script, stdout=subprocess.PIPE)
         owned = re.search(rb"^RUN_DIR=([^\r\n]+) PID=(\d+) PORT=(\d+) GPU=(\d+)$", result.stdout, re.MULTILINE)
         if not owned:
@@ -216,39 +219,41 @@ def open_model(stack, sim, a800, args, root):
     raise RuntimeError(f"Qwen endpoint did not become ready on A800 loopback port {port}.")
 
 
-def stage_bundle(sim, root, manifest):
-    git_head = None
-    if (TRON2_REPO / ".git").exists():
-        try:
-            git_head = subprocess.run(
-                ["git", "rev-parse", "--verify", "HEAD"], cwd=TRON2_REPO,
-                check=True, capture_output=True, text=True, timeout=5,
-            ).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            pass
+def prepare_remote_run(sim, root, manifest):
+    repo = manifest["settings"]["repo"]
+    revision = ["rev-parse", "--verify", "HEAD"]
+    local = subprocess.check_output(["git", "-C", TRON2_REPO, *revision], text=True).strip()
+    remote = sim.run("git", "-C", repo, *revision, capture_output=True, text=True).stdout.strip()
+    if local != remote:
+        raise RuntimeError(
+            f"Update {repo} on {sim.host} to the Mac TRON2 revision before running. "
+            f"Mac {local[:12]}, simulation host {remote[:12]}."
+        )
+    changes = sim.run(
+        "git", "-C", repo, "status", "--porcelain", "--untracked-files=normal", capture_output=True, text=True,
+    ).stdout.splitlines()
     if "remote_root" not in manifest:
-        remote = sim.run("mktemp", "-d", manifest["settings"]["runtime"] + "/mac-tron2.XXXXXXXX", capture_output=True, text=True)
-        manifest["remote_root"] = remote.stdout.strip()
+        result = sim.run("mktemp", "-d", manifest["settings"]["runtime"] + "/mac-tron2.XXXXXXXX", capture_output=True, text=True)
+        manifest["remote_root"] = result.stdout.strip()
         save_manifest(root, manifest)
-    remote = manifest["remote_root"]
-    with tempfile.TemporaryFile() as archive:
-        with tarfile.open(fileobj=archive, mode="w") as tar:
-            for path in sorted(BUNDLE.rglob("*")):
-                if path.is_file() and "__pycache__" not in path.parts:
-                    tar.add(path, arcname=str(Path("bundle") / path.relative_to(BUNDLE)))
-            tar.add(HERE / "dashboard_instrumentation.py", arcname="bundle/dashboard_instrumentation.py")
-            # Resolve scripts.run_tron2_model from this batch's bundle before the shared checkout.
-            tar.addfile(tarfile.TarInfo("bundle/scripts/__init__.py"))
-            stock_runner = TRON2_REPO / "scripts" / "run_tron2_model.py"
-            tar.add(stock_runner, arcname="bundle/scripts/run_tron2_model.py")
-        archive.seek(0)
-        bundle_sha256 = hashlib.file_digest(archive, "sha256").hexdigest()
-        archive.seek(0)
-        sim.run("tar", "-xf", "-", "-C", remote, stdin=archive)
-    return {"local_git_head": git_head, "bundle_sha256": bundle_sha256}
+    return {"repo": repo, "git_head": remote, "working_tree_changes": changes}
 
 
-def record_event(attempt, index, event):
+def verify_vision(sim, manifest, endpoint, token):
+    repo = PurePosixPath(manifest["settings"]["repo"])
+    port, model = endpoint
+    probe = (
+        "import sys\n"
+        "from scripts.run_tron2_model import _check_vision_endpoint\n"
+        "_check_vision_endpoint(sys.argv[1], sys.argv[2], sys.stdin.readline().strip(), True)\n"
+    )
+    print(f"Checking vision on the shared {model} endpoint.", flush=True)
+    sim.run("env", f"PYTHONPATH={repo}", "NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost",
+            repo / ".venv/bin/python", "-c", probe, model, f"http://127.0.0.1:{port}/v1/chat/completions",
+            input=token + "\n", text=True)
+
+
+def record_event(attempt, index, event, prefix=""):
     if event["type"] == "frame":
         image = base64.b64decode(event["jpeg"], validate=True)
         if image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"):
@@ -257,7 +262,7 @@ def record_event(attempt, index, event):
     payload = json.dumps(event, ensure_ascii=False).encode()
     save_bytes(attempt / "events" / f"{index:08d}.json", payload)
     if event["type"] in ("request", "reply"):
-        print(f"  {event.get('model')} {event['type']} {event.get('status', '')}".rstrip(), flush=True)
+        print(f"{prefix}  {event.get('model')} {event['type']} {event.get('status', '')}".rstrip(), flush=True)
     return index + 1
 
 
@@ -303,50 +308,79 @@ def completed(attempt):
     return None
 
 
-def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, *, bundle_provenance, reuse_verified_vision):
+def episode_lines(stream, stop):
+    if stop is None:
+        yield from stream
+        return
+    pending = b""
+    while not stop.is_set():
+        if not select.select([stream], [], [], 0.25)[0]:
+            continue
+        chunk = os.read(stream.fileno(), 65536)
+        if not chunk:
+            if pending:
+                yield pending
+            return
+        *lines, pending = (pending + chunk).split(b"\n")
+        for line in lines:
+            yield line + b"\n"
+
+
+def update_episode(root, manifest, lock, episode, **values):
+    with lock:
+        episode.update(values)
+        save_manifest(root, manifest)
+
+
+def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, *, source_provenance,
+                reuse_verified_vision, manifest_lock, stop=None):
     old = episode.get("active_attempt")
     if old:
         remote_old = PurePosixPath(manifest["remote_root"]) / old
         download(sim, remote_old, root / old)
         if completed(root / old):
-            episode["state"] = "complete"
-            save_manifest(root, manifest)
+            update_episode(root, manifest, manifest_lock, episode, state="complete")
             return ()
+
+    if stop is not None and stop.is_set():
+        return ()
 
     attempts = root / "episodes" / episode["id"]
     attempts.mkdir(parents=True, exist_ok=True)
     index = max((int(path.name.split("-")[1]) for path in attempts.glob("attempt-[0-9]*") if path.is_dir()), default=0) + 1
     attempt = attempts / f"attempt-{index:03d}"
     (attempt / "events").mkdir(parents=True)
-    save_bytes(attempt / "bundle_provenance.json", (json.dumps(bundle_provenance, indent=2) + "\n").encode())
+    save_bytes(attempt / "source_provenance.json", (json.dumps(source_provenance, indent=2) + "\n").encode())
     relative = attempt.relative_to(root).as_posix()
-    episode.update(state="running", active_attempt=relative)
-    save_manifest(root, manifest)
+    update_episode(root, manifest, manifest_lock, episode, state="running", active_attempt=relative)
     settings = manifest["settings"]
     remote = PurePosixPath(manifest["remote_root"]) / relative
-    entry = PurePosixPath(manifest["remote_root"]) / "bundle" / "remote_episode.py"
+    entry = PurePosixPath(settings["repo"]) / "codex-vdm-mac" / "tron2_runner" / "remote_episode.py"
     command = [
         "python3", entry, "--attempt", remote, "--repo", settings["repo"], "--vendor", settings["vendor"],
         "--runtime", settings["runtime"], "--variant", episode["variant"], "--tier", episode["tier"],
         "--seed", episode["seed"], "--blocks", settings["blocks"], "--jitter", settings["jitter"],
         "--model", MODEL, "--model-port", model_port, "--vdm-port", vdm_port, "--gpu", gpu,
+        "--task", settings.get("task", "cube-lift"),
     ]
     if reuse_verified_vision:
         command.append("--reuse-verified-vision")
     print(f"{episode['id']} · attempt {index}", flush=True)
     process = subprocess.Popen(sim.command(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               text=True, start_new_session=True)
+                               start_new_session=True)
+    prefix = f"[{episode['id']}] " if stop is not None else ""
     interrupted = False
     count = 0
     try:
-        process.stdin.write(token + "\n")
+        process.stdin.write((token + "\n").encode())
         process.stdin.flush()
-        for line in process.stdout:
+        for raw in episode_lines(process.stdout, stop):
+            line = raw.decode("utf-8", errors="replace")
             if line.startswith(EVENT_PREFIX):
-                count = record_event(attempt, count, json.loads(line[len(EVENT_PREFIX):]))
+                count = record_event(attempt, count, json.loads(line[len(EVENT_PREFIX):]), prefix)
             else:
-                print(line, end="", flush=True)
-        process.wait()
+                print(prefix + line, end="", flush=True)
+        interrupted = stop is not None and stop.is_set()
     except KeyboardInterrupt:
         interrupted = True
     finally:
@@ -355,18 +389,17 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
         process.stdin = None
         try:
             remaining, _ = process.communicate(timeout=12)
-            for line in remaining.splitlines():
-                if line.startswith(EVENT_PREFIX):
-                    count = record_event(attempt, count, json.loads(line[len(EVENT_PREFIX):]))
+            if not interrupted:
+                for line in remaining.decode("utf-8", errors="replace").splitlines():
+                    if line.startswith(EVENT_PREFIX):
+                        count = record_event(attempt, count, json.loads(line[len(EVENT_PREFIX):]), prefix)
         except subprocess.TimeoutExpired:
             stop_local(process)
-        episode["state"] = "interrupted" if interrupted else "error"
-        save_manifest(root, manifest)
+        update_episode(root, manifest, manifest_lock, episode, state="interrupted" if interrupted else "error")
         download(sim, remote, attempt)
         if completed(attempt):
-            episode["state"] = "complete"
-        save_manifest(root, manifest)
-    if interrupted:
+            update_episode(root, manifest, manifest_lock, episode, state="complete")
+    if interrupted and stop is None:
         raise KeyboardInterrupt
     try:
         return tuple(read_json(attempt / "evaluation" / "results.json")["verified_vision_endpoints"])
@@ -375,13 +408,19 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
 
 
 def write_report(root, manifest):
-    lines = ["# TRON2 批次结果", "", "| Episode | 状态 | 抬升 | 最终抬升 cm | 桌面峰值 N | 录像 |", "| --- | --- | --- | ---: | ---: | --- |"]
+    stack = manifest["settings"].get("task") == "cube-stack"
+    success, metric = ("堆叠", "目标中心误差 mm") if stack else ("抬升", "最终抬升 cm")
+    lines = ["# TRON2 批次结果", "", f"| Episode | 状态 | {success} | {metric} | 桌面峰值 N | 录像 |",
+             "| --- | --- | --- | ---: | ---: | --- |"]
     for episode in manifest["episodes"]:
         active = episode.get("active_attempt")
         row = completed(root / active) if active and episode["state"] == "complete" else None
         if row:
             video = f"{active}/evaluation/{row['video']}"
-            lines.append(f"| {episode['id']} | complete | {'是' if row['task_completed'] else '否'} | {row['final_lift_cm']:.2f} | {row['table_peak_normal_n']:.2f} | [录像]({video}) |")
+            ok = row.get("cube_placed", row["task_completed"]) if stack else row["task_completed"]
+            value = row.get("placement_error_mm" if stack else "final_lift_cm")
+            formatted = "—" if value is None else f"{value:.2f}"
+            lines.append(f"| {episode['id']} | complete | {'是' if ok else '否'} | {formatted} | {row['table_peak_normal_n']:.2f} | [录像]({video}) |")
         else:
             lines.append(f"| {episode['id']} | {episode['state']} | — | — | — | — |")
     save_bytes(root / "recordings.md", ("\n".join(lines) + "\n").encode())
@@ -395,7 +434,11 @@ def main():
     parser.add_argument("--conditions", nargs="+", choices=CONDITIONS)
     parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--max-code-blocks", type=int)
-    parser.add_argument("--sim-gpu", default="auto")
+    parser.add_argument("--task", choices=TASKS, help="Evaluation task for a new run. Defaults to cube-lift.")
+    simulation_gpus = parser.add_mutually_exclusive_group()
+    simulation_gpus.add_argument("--sim-gpu", help="Run serially on this GPU or auto-select one.")
+    simulation_gpus.add_argument("--sim-gpus", nargs=2, type=int, metavar=("GPU1", "GPU2"),
+                                 help="Run up to two episodes concurrently on these distinct 4090w GPUs.")
     parser.add_argument("--a800-gpu", default="auto")
     parser.add_argument("--a800-port", type=int, help="Attach to a running A800 loopback endpoint instead of starting one.")
     parser.add_argument("--dashboard-port", type=int, default=8120)
@@ -410,11 +453,13 @@ def main():
     seeds = args.seeds if args.seeds is not None else [4]
     if budgets < 1 or min(seeds) < 0 or len(set(seeds)) != len(seeds):
         parser.error("Use positive code block budgets and distinct nonnegative seeds.")
-    if args.resume and any(value is not None for value in (args.conditions, args.seeds, args.max_code_blocks)):
-        parser.error("A resumed run uses its saved conditions, seeds, and code budget.")
+    if args.resume and any(value is not None for value in (args.conditions, args.seeds, args.max_code_blocks, args.task)):
+        parser.error("A resumed run uses its saved task, conditions, seeds, and code budget.")
     for value in (args.sim_gpu, args.a800_gpu):
-        if value != "auto" and not value.isdecimal():
+        if value not in (None, "auto") and not value.isdecimal():
             parser.error("GPU values must be auto or a nonnegative integer.")
+    if args.sim_gpus is not None and (min(args.sim_gpus) < 0 or len(set(args.sim_gpus)) != 2):
+        parser.error("--sim-gpus requires two distinct nonnegative GPU indices.")
     for port in (args.dashboard_port, args.a800_port):
         if port is not None and not 1 <= port <= 65535:
             parser.error("Ports must be between 1 and 65535.")
@@ -438,6 +483,7 @@ def main():
             "runtime": str(base / "tron2-route2-runtime"), "blocks": budgets, "jitter": 0.02,
             "sim_host": args.sim_host, "a800_host": args.a800_host,
             "a800_base": str(args.a800_base) if args.a800_base is not None else None,
+            "task": args.task or "cube-lift", "sim_gpus": args.sim_gpus,
         }, "episodes": []}
         for condition in dict.fromkeys(args.conditions or ["v1:M3"]):
             variant, tier = condition.split(":")
@@ -455,8 +501,39 @@ def main():
         manifest = read_json(root / "manifest.json")
         if args.a800_base is None and (saved_base := manifest["settings"].get("a800_base")):
             args.a800_base = PurePosixPath(saved_base)
+        if args.sim_gpu is None:
+            if args.sim_gpus is None:
+                args.sim_gpus = manifest["settings"].get("sim_gpus")
+            args.sim_gpu = "auto"
         run(root, manifest, args)
     return int(any(episode["state"] != "complete" for episode in manifest["episodes"]))
+
+
+def run_parallel(pending, gpus, launch, report):
+    queue = iter(pending)
+    stop = Event()
+    with ThreadPoolExecutor(max_workers=len(gpus)) as pool:
+        active = {}
+
+        def launch_next(gpu):
+            episode = next(queue, None)
+            if episode is not None:
+                future = pool.submit(launch, episode, gpu, stop)
+                active[future] = (episode, gpu)
+
+        try:
+            for gpu in gpus:
+                launch_next(gpu)
+            while active:
+                finished, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    episode, gpu = active.pop(future)
+                    future.result()
+                    report(episode)
+                    launch_next(gpu)
+        except BaseException:
+            stop.set()
+            raise
 
 
 def run(root, manifest, args):
@@ -480,7 +557,7 @@ def run(root, manifest, args):
         with ExitStack() as stack:
             control = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="capx-tron2-", dir="/tmp")))
             sim = stack.enter_context(SSH(manifest["settings"]["sim_host"], control / "sim"))
-            bundle_provenance = stage_bundle(sim, root, manifest)
+            source_provenance = prepare_remote_run(sim, root, manifest)
             vdm_port, token = open_vdm(stack, sim, root, cli) if cli else (0, "")
             a800 = stack.enter_context(SSH(manifest["settings"]["a800_host"], control / "a800"))
             model_port = open_model(stack, sim, a800, args, root)
@@ -489,15 +566,32 @@ def run(root, manifest, args):
                 "M3": ((vdm_port, VDM_MODEL), "visual_differencing"),
             }
             verified_vision = set()
-            for episode in pending:
-                endpoint, role = vision_endpoints.get(episode["tier"], (None, None))
-                roles = run_episode(sim, root, manifest, episode, model_port, vdm_port, token, args.sim_gpu,
-                                    bundle_provenance=bundle_provenance,
-                                    reuse_verified_vision=endpoint in verified_vision)
-                if endpoint is not None and role in roles:
-                    verified_vision.add(endpoint)
-                write_report(root, manifest)
+            manifest_lock = Lock()
+
+            def launch(episode, gpu, stop=None):
+                endpoint, _ = vision_endpoints.get(episode["tier"], (None, None))
+                return run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu,
+                                   source_provenance=source_provenance, reuse_verified_vision=endpoint in verified_vision,
+                                   manifest_lock=manifest_lock, stop=stop)
+
+            def report(episode):
+                with manifest_lock:
+                    write_report(root, manifest)
                 print(f"  {episode['state']} · {episode_url(args.dashboard_port, root, episode)}", flush=True)
+
+            if args.sim_gpus:
+                tiers = {row["tier"] for row in pending}
+                for tier, (endpoint, _) in vision_endpoints.items():
+                    if tier in tiers:
+                        verify_vision(sim, manifest, endpoint, token if tier == "M3" else "")
+                        verified_vision.add(endpoint)
+                run_parallel(pending, args.sim_gpus, launch, report)
+            else:
+                for episode in pending:
+                    endpoint, role = vision_endpoints.get(episode["tier"], (None, None))
+                    if role in launch(episode, args.sim_gpu):
+                        verified_vision.add(endpoint)
+                    report(episode)
     finally:
         write_report(root, manifest)
         print(f"Results {root / 'recordings.md'}", flush=True)

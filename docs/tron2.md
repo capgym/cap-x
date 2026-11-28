@@ -22,9 +22,9 @@ CUDA perception stack on 4090w.
 All TRON2 profiles use the `tron2_cube_lift_low_level` environment. The tabletop
 scene uses elliptic contact cones and `impratio=10`. CGN candidates are ranked from
 the perception data. The selected motion is planned from the measured arm state
-when requested. MuJoCo resolves table contact, and the action log reports each
-loaded link with its peak normal load and contact duration. Run the standalone
-motor probe in its own test session because it also publishes motor state.
+when requested. Recorded evaluations write simulated contact measurements to
+`physical_metrics.json`. Run the standalone motor probe in its own test session
+because it also publishes motor state.
 
 `goto_pose_left()` accepts a position and WXYZ quaternion in the `base_Link`
 frame. It uses the measured orientation if the quaternion is omitted. Pass a
@@ -37,9 +37,10 @@ the final target check. The ServoJ log records the actual send rate and original
 controller notifications.
 
 The local planner diagnoses endpoints that fail its bounded IK search and
-refines large joint steps along the path. During ServoJ execution, the tabletop
-simulator monitors table contact and can interrupt the stream and send one hold
-target. This protection uses simulated contact forces.
+refines large joint steps along the path. ServoJ runs without a collision
+observer by default in loopback simulation. An explicitly configured observer
+can interrupt the stream and request a hold. MoveJ reports a missed waypoint
+using measured joint error.
 
 ## Worktrees and runtime files
 
@@ -54,10 +55,11 @@ target. This protection uses simulated contact forces.
 | 4090w `~/btian/capx-qwen` | Qwen serving environment and checkpoint |
 | 4090w `~/btian/capx-tron2-runs/` | New TRON2 run outputs, with one directory per run |
 
-Both `tron2-sim` worktrees use `codex/tron2-single-world`. Keep the Mac and
-Linux checkouts on the same revision. The old `cap-x-tron2` worktree and
-temporary trial folders on 4090w contain historical changes and recordings. The outer Mac `Cap-X`
-folder is a workspace container. Run Git inside its child worktrees.
+Both `tron2-sim` worktrees use `codex/tron2-single-world`. Make changes in the
+Mac TRON2 worktree and sync the branch to the persistent 4090w worktree before
+running. The Mac runner launches directly from the 4090w worktree and puts each
+run's logs, results, and recordings in its run directory. The outer Mac `Cap-X`
+folder is a workspace container. Run Git inside `tron2-sim` for TRON2 work.
 
 The 4090w trial currently uses the Python environment from the upstream checkout.
 The launcher places the selected TRON2 checkout first on `PYTHONPATH` so the

@@ -38,13 +38,13 @@ def move_left_servoj_path(env, path: np.ndarray, duration_sec: float) -> dict:
         "contact_stop": None,
     }
 
-    def stream(guard) -> None:
+    def stream(interrupt: threading.Event) -> None:
         nonlocal sent_final_target
         start = time.monotonic()
         i = 0
         while i < len(commands) and not stop.is_set():
             due = start + i / _RATE_HZ
-            if guard.detected.wait(max(0.0, due - time.monotonic())) or stop.is_set():
+            if interrupt.wait(max(0.0, due - time.monotonic())) or stop.is_set():
                 return
             result["notifications"].extend(client.drain_servoj_notifications())
             if result["notifications"]:
@@ -56,20 +56,20 @@ def move_left_servoj_path(env, path: np.ndarray, duration_sec: float) -> dict:
             latest = min(len(commands) - 1, max(i, int((now - start) * _RATE_HZ)))
             result["dropped_samples"] += latest - i
             result["late_samples"] += now - start - latest / _RATE_HZ > 0.001
-            if guard.detected.is_set():
+            if interrupt.is_set():
                 return
             client.send_servoj(commands[latest], filter_ratio=1.0)
             sent_at.append(now)
             sent_final_target = latest == len(commands) - 1
             i = latest + 1
 
-    def settle(guard) -> None:
+    def settle(interrupt: threading.Event) -> None:
         nonlocal settle_wall_s
         start = time.monotonic()
         minimum = start + 0.35
         deadline = minimum + 3.0
         # Keep watching for contact even after the last trajectory frame.
-        while not (stop.is_set() or guard.detected.is_set()):
+        while not (stop.is_set() or interrupt.is_set()):
             result["notifications"].extend(client.drain_servoj_notifications())
             now = time.monotonic()
             next_deadline = minimum
@@ -82,62 +82,82 @@ def move_left_servoj_path(env, path: np.ndarray, duration_sec: float) -> dict:
                 if not client.servoj_receive_alive():
                     result["error"] = "ServoJ feedback receiver stopped"
                     break
-            guard.detected.wait(min(0.025, max(0.0, next_deadline - now)))
+            interrupt.wait(min(0.025, max(0.0, next_deadline - now)))
         settle_wall_s = time.monotonic() - start
 
     def hold_after_contact(guard, detected_during: str) -> None:
         # This worker is still the sole writer for the action. An original
         # trajectory frame already in flight can finish before the hold.
-        target = np.asarray(guard.trigger["q16_rad"])
+        trigger = dict(guard.trigger)
         contact = {
             "detected_during": detected_during,
-            "trigger": guard.trigger,
+            "trigger": trigger,
             "hold_sent": False,
             "hold_send_latency_ms": None,
+            "hold_sent_monotonic_s": None,
+            "hold_target_q16_rad": None,
             "motor_target_matched": False,
+            "motor_target_matched_monotonic_s": None,
+            "hold_verified": False,
             "hold_notifications": [],
             "hold_transport_error": None,
+            "hold_feedback_error": None,
+            "after": {},
         }
         result["contact_stop"] = contact
-        result["notifications"].extend(client.drain_servoj_notifications())
         try:
+            result["notifications"].extend(client.drain_servoj_notifications())
+            target = np.array(env.servoj_hold_target(guard), dtype=float)
+            if target.shape != (16,) or not np.isfinite(target).all():
+                raise ValueError("ServoJ contact hold requires 16 finite measured joint angles")
+            contact["hold_target_q16_rad"] = target.tolist()
             if not client.servoj_receive_alive():
                 raise ConnectionError("ServoJ feedback receiver stopped before the contact hold")
             sent_after_s = time.monotonic()
             client.send_servoj(target, filter_ratio=1.0)
             contact["hold_sent"] = True
-            contact["hold_send_latency_ms"] = 1e3 * (sent_after_s - guard.trigger["wall_monotonic_s"])
+            contact["hold_sent_monotonic_s"] = sent_after_s
+            contact["hold_send_latency_ms"] = 1e3 * (sent_after_s - trigger["wall_monotonic_s"])
             deadline = sent_after_s + _HOLD_VERIFY_TIMEOUT_SEC
             while True:
                 contact["hold_notifications"].extend(client.drain_servoj_notifications())
                 state = env.servoj_contact_state(guard)
-                contact["motor_target_matched"] = env.servoj_hold_target_received(target, sent_after_s)
+                contact["after"] = state
+                matched_at = env.servoj_hold_target_match_time(target, sent_after_s)
+                contact["motor_target_matched"] = matched_at is not None
+                if matched_at is not None and contact["motor_target_matched_monotonic_s"] is None:
+                    contact["motor_target_matched_monotonic_s"] = matched_at
                 if not client.servoj_receive_alive():
                     raise ConnectionError("ServoJ feedback receiver stopped during the contact hold")
-                if contact["motor_target_matched"] and state.get("unloaded") and state.get("stationary"):
+                if contact["motor_target_matched"] and state.get("stationary"):
+                    contact["hold_verified"] = not contact["hold_notifications"]
                     break
                 if time.monotonic() >= deadline or stop.wait(1 / _RATE_HZ):
                     break
         except Exception as exc:
             contact["hold_transport_error"] = f"{type(exc).__name__}: {exc}"
-        contact["after"] = env.servoj_contact_state(guard)
+        try:
+            contact["after"] = env.servoj_contact_state(guard)
+        except Exception as exc:
+            contact["hold_feedback_error"] = f"{type(exc).__name__}: {exc}"
 
     def run_action(guard) -> None:
+        interrupt = guard.detected if guard is not None else stop
         try:
-            stream(guard)
+            stream(interrupt)
         except Exception as exc:
             result["error"] = f"{type(exc).__name__}: {exc}"
         detected_during = "settle" if sent_final_target else "stream"
         try:
-            if not guard.detected.is_set():
+            if not interrupt.is_set():
                 detected_during = "settle"
-                settle(guard)
-            if not env.finish_servoj_without_contact(guard):
+                settle(interrupt)
+            if guard is not None and not env.finish_servoj_without_contact(guard):
                 hold_after_contact(guard, detected_during)
         except Exception as exc:
             result["error"] = f"{type(exc).__name__}: {exc}"
 
-    with env.servoj_table_contact_guard() as guard:
+    with env.servoj_contact_guard() as guard:
         worker = threading.Thread(target=run_action, args=(guard,), name="tron2-servoj", daemon=True)
         worker.start()
         try:

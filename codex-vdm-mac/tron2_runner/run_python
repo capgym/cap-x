@@ -5,7 +5,7 @@ python="$PWD/.venv/bin/python"
 case "${1:-}" in
     scripts/run_tron2_model.py|*/scripts/run_tron2_model.py)
         shift
-        export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+        export PYTHONPATH="$PWD:$here/..${PYTHONPATH:+:$PYTHONPATH}"
         exec "$python" "$here/run_rgbd.py" "$@"
         ;;
 esac

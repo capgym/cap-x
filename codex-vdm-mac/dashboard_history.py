@@ -50,9 +50,13 @@ def tron2_history(attempt: Path, *, include_events: bool) -> dict:
     responses = path_in_trial("all_responses.json")
     metrics = {
         key: trial[key]
-        for key in ("task_completed", "reward", "episode_wall_sec", "final_lift_cm", "table_peak_normal_n")
+        for key in ("task_completed", "reward", "episode_wall_sec", "final_lift_cm", "table_peak_normal_n",
+                    "placement_error_mm", "cube_placed")
         if trial.get(key) is not None
     }
+    task = trial.get("task") or (results.get("task") if isinstance(results, dict) else None)
+    if isinstance(task, str):
+        metrics["task"] = task
     snapshot = {
         "summary": _text(summary) if summary is not None else "",
         "metrics": metrics,

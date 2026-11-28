@@ -229,14 +229,13 @@ class Tron2ControlReducedApi(ApiBase):
             raise ValueError("MoveJ needs finite joint targets and a positive duration")
         current = self._env._read_arm_joints()[:7]
         path = np.stack((current, target))
-        with self._env.motion_feedback("move-to-joints"):
-            try:
-                sent = self._env.move_left_joint_path(path, duration_sec)
-            except Tron2MotionRejection as error:
-                self._env._log_motion_rejection(error, "move-to-joints")
-                self._env.record_rejected_motion()
-                sent = False
-            measured = self._env._read_arm_joints()[:7]
+        try:
+            sent = self._env.move_left_joint_path(path, duration_sec)
+        except Tron2MotionRejection as error:
+            self._env._log_motion_rejection(error, "move-to-joints")
+            self._env.record_rejected_motion()
+            sent = False
+        measured = self._env._read_arm_joints()[:7]
         errors = np.abs(target - measured)
         joint = int(np.argmax(errors))
         reached = sent and bool(errors[joint] <= 0.015)

@@ -1,6 +1,7 @@
 """Run one isolated Route 2 episode and forward its dashboard events over SSH."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -36,14 +37,21 @@ def forward(events, log):
                 print(PREFIX + json.dumps(event), flush=True)
 
 
-def idle_gpu(selection):
+@contextmanager
+def reserve_gpu(selection, runtime):
     rows = subprocess.check_output([
         "nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu", "--format=csv,noheader,nounits",
     ], text=True)
     for row in rows.splitlines():
         gpu, memory, utilization = (int(value) for value in row.split(","))
         if (selection == "auto" or gpu == int(selection)) and memory <= 256 and utilization == 0:
-            return str(gpu)
+            with (runtime / f".simulation-gpu-{gpu}.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                yield str(gpu)
+                return
     raise RuntimeError("No idle simulation GPU matches the selection. Resume this run when a card is free.")
 
 
@@ -64,10 +72,11 @@ def run(args):
     status = {"exit_code": 1, "interrupted": False}
     process = None
     log = None
+    leases = ExitStack()
     try:
-        gpu = idle_gpu(args.gpu)
+        gpu = leases.enter_context(reserve_gpu(args.gpu, args.runtime))
         status["gpu"] = gpu
-        bundle = Path(__file__).resolve().parent
+        runner = Path(__file__).resolve().parent
         event_path = attempt / "dashboard-events.log"
         event_path.touch()
         output = attempt / "data"
@@ -78,8 +87,9 @@ def run(args):
         env.pop("CAPX_TRON2_CGN_CANDIDATES", None)
         env.update(
             TRON2_VDM_API_KEY=vdm_token, TRON2_DASHBOARD_EVENTS=str(event_path),
-            TRON2_PYTHON=str(bundle / "run_python"), TRON2_SDK_DIR=str(args.runtime / "sdk"),
+            TRON2_PYTHON=str(runner / "run_python"), TRON2_SDK_DIR=str(args.runtime / "sdk"),
             CAPX_PROMPT_VARIANT=args.variant, CAPX_THINKING_CODE_MODEL=args.model, CAPX_THINKING_MODE="thinking_on",
+            CAPX_TRON2_TASK=args.task,
             CAPX_THINKING_REQUEST_TIMEOUT_S="540", CAPX_THINKING_TRIAL_TIMEOUT_S="3600",
             CAPX_TRON2_LEFT_MOTION="servoj", HF_HUB_OFFLINE="1", IMAGEIO_FFMPEG_NO_PREVENT_SIGINT="1",
             CUDA_VISIBLE_DEVICES=gpu, MUJOCO_EGL_DEVICE_ID=gpu,
@@ -124,13 +134,16 @@ def run(args):
         status["error"] = str(error)
         print(str(error), file=sys.stderr, flush=True)
     finally:
-        if process is not None and process.poll() is None:
-            terminate(process)
-        if log is not None:
-            log.close()
-        temporary = attempt / "launch_status.tmp"
-        temporary.write_text(json.dumps(status) + "\n")
-        temporary.replace(attempt / "launch_status.json")
+        try:
+            if process is not None and process.poll() is None:
+                terminate(process)
+            if log is not None:
+                log.close()
+            temporary = attempt / "launch_status.tmp"
+            temporary.write_text(json.dumps(status) + "\n")
+            temporary.replace(attempt / "launch_status.json")
+        finally:
+            leases.close()
     return status["exit_code"]
 
 
@@ -143,6 +156,7 @@ def main():
     for name in ("model-port", "vdm-port", "seed", "blocks"):
         parser.add_argument("--" + name, type=int, required=True)
     parser.add_argument("--jitter", type=float, required=True)
+    parser.add_argument("--task", choices=("cube-lift", "cube-stack"), default="cube-lift")
     parser.add_argument("--reuse-verified-vision", action="store_true")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, signal.default_int_handler)

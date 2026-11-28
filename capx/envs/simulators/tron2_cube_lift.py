@@ -19,6 +19,8 @@ import mujoco
 import numpy as np
 
 from capx.envs.base import BaseEnv
+from capx.integrations.tron2.cameras import load_camera_rig
+from capx.integrations.tron2.collision_observer import OfficialCollisionObserver
 from capx.integrations.tron2.motor_sim import MotorTransport, Tron2MotorSim
 from capx.integrations.tron2.official_client import (
     DEFAULT_HOME_Q16,
@@ -41,126 +43,15 @@ _TARGET_LIFT_M = 0.10
 GRIPPER_OPEN_RAD = 0.72
 GRIPPER_CLOSE_RAD = 0.0
 
-_SERVOJ_CONTACT_FORCE_N = 50.0
-_SERVOJ_CONTACT_DWELL_S = 0.010
 _SERVOJ_HOLD_DWELL_S = 0.100
 
 
-class _ServoJTableContact:
-    """Collect one contact trigger and the resulting force and speed under the physics lock."""
-
-    def __init__(self, qpos: np.ndarray, left_dofs: np.ndarray) -> None:
-        self.qpos = qpos
-        self.left_dofs = left_dofs
-        self.over_since: dict[int, float] = {}
+class _ServoJOfficialContact:
+    def __init__(self) -> None:
         self.detected = threading.Event()
         self.trigger: dict[str, Any] = {}
-        self.force_low_since_s: float | None = None
         self.speed_low_since_s: float | None = None
         self.latest: dict[str, Any] = {}
-
-    def observe_after_contact(self, data: mujoco.MjData, table_force_n: float) -> None:
-        now = float(data.time)
-        speed = float(np.max(np.abs(data.qvel[self.left_dofs])))
-        if table_force_n > 5.0:
-            self.force_low_since_s = None
-        elif self.force_low_since_s is None:
-            self.force_low_since_s = now
-        if speed > 0.025:
-            self.speed_low_since_s = None
-        elif self.speed_low_since_s is None:
-            self.speed_low_since_s = now
-        self.latest = {
-            "sim_time_s": now,
-            "total_normal_force_n": table_force_n,
-            "max_left_joint_speed_rad_s": speed,
-            "unloaded": self.force_low_since_s is not None
-            and now - self.force_low_since_s + 1e-12 >= _SERVOJ_HOLD_DWELL_S,
-            "stationary": self.speed_low_since_s is not None
-            and now - self.speed_low_since_s + 1e-12 >= _SERVOJ_HOLD_DWELL_S,
-        }
-
-
-class _TableContactFeedback:
-    """Summarize solver-measured left-arm contact with the table during one motion."""
-
-    def __init__(self, model: mujoco.MjModel) -> None:
-        self.model = model
-        self.table_id = model.body("table").id
-        self.base_id = model.body("base_Link").id
-        self.wrist_id = model.body("wrist_roll_L_Link").id
-        root_id = model.body("proximal_pitch_L_Link").id
-        self.arm_bodies = {root_id}
-        for body in range(root_id + 1, model.nbody):
-            if model.body_parentid[body] in self.arm_bodies:
-                self.arm_bodies.add(body)
-        self.force = np.empty(6)
-        self.summary: dict[int, tuple[float, int]] | None = None
-        self.loaded = False
-        self.servoj: _ServoJTableContact | None = None
-
-    def left_tcp_base(self, data: mujoco.MjData) -> list[float]:
-        wrist_rotation = data.xmat[self.wrist_id].reshape(3, 3)
-        tcp_world = data.xpos[self.wrist_id] + wrist_rotation @ LEFT_WRIST_TO_TCP_M
-        base_rotation = data.xmat[self.base_id].reshape(3, 3)
-        return (base_rotation.T @ (tcp_world - data.xpos[self.base_id])).tolist()
-
-    def sample(self, data: mujoco.MjData) -> None:
-        guard = self.servoj
-        if self.summary is None and guard is None:
-            return
-        body_loads: dict[int, float] = {}
-        normal_vectors: dict[int, np.ndarray] = {}
-        for index, contact in enumerate(data.contact):
-            if contact.efc_address < 0 or contact.geom1 < 0 or contact.geom2 < 0:
-                continue
-            a, b = self.model.geom_bodyid[contact.geom]
-            if a != self.table_id and b != self.table_id:
-                continue
-            body = b if a == self.table_id else a
-            if body in self.arm_bodies:
-                mujoco.mj_contactForce(self.model, data, index, self.force)
-                if self.force[0] > 0:
-                    force_n = float(self.force[0])
-                    body_loads[body] = body_loads.get(body, 0.0) + force_n
-                    if guard is not None and not guard.detected.is_set():
-                        normal = force_n * contact.frame[:3]
-                        if a != self.table_id:
-                            normal = -normal
-                        if body in normal_vectors:
-                            normal_vectors[body] += normal
-                        else:
-                            normal_vectors[body] = normal
-        self.loaded = bool(body_loads)
-        if self.summary is not None:
-            for body, load in body_loads.items():
-                peak_load, loaded_steps = self.summary.get(body, (0.0, 0))
-                self.summary[body] = max(peak_load, load), loaded_steps + 1
-        if guard is None:
-            return
-        if not guard.detected.is_set():
-            now = float(data.time)
-            guard.over_since = {
-                body: guard.over_since.get(body, now)
-                for body, load in body_loads.items()
-                if load >= _SERVOJ_CONTACT_FORCE_N
-            }
-            qualifying = [body for body, start in guard.over_since.items()
-                          if now - start + 1e-12 >= _SERVOJ_CONTACT_DWELL_S]
-            if not qualifying:
-                return
-            body = max(qualifying, key=body_loads.__getitem__)
-            guard.trigger = {
-                "sim_time_s": now,
-                "wall_monotonic_s": time.monotonic(),
-                "link": self.model.body(body).name,
-                "normal_force_n": body_loads[body],
-                "normal_force_world_n": normal_vectors[body].tolist(),
-                "tcp_base_m": self.left_tcp_base(data),
-                "q16_rad": data.qpos[guard.qpos].tolist(),
-            }
-            guard.detected.set()
-        guard.observe_after_contact(data, sum(body_loads.values()))
 
 
 _GRIPPER_BASE_TO_TCP_M = np.array([-0.0021, 0.0, -0.1313])
@@ -348,13 +239,15 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         controller_host: str = "127.0.0.1",
         controller_port: int = 5000,
         accid: str = "DACH_TRON2A_001",
-        primary_camera: str = "robot0_robotview",
+        primary_camera: str | None = None,
+        camera_rig_path: str | Path | None = None,
         render_width: int = 640,
         render_height: int = 480,
         max_steps: int = 1000,
         seed: int | None = None,
         motor_command_timeout_sec: float = 0.0,
         motor_transport: MotorTransport | None = None,
+        contact_observer: OfficialCollisionObserver | None = None,
     ) -> None:
         super().__init__()
         if controller_host != "127.0.0.1":
@@ -366,13 +259,21 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         self.cube_xy_jitter_m = 0.0
 
         self.xml_path = Path(xml_path) if xml_path is not None else _DEFAULT_XML
-        self.primary_camera = primary_camera
-        self.save_camera_name = primary_camera
         self._render_width = int(render_width)
         self._render_height = int(render_height)
         self._rng = np.random.default_rng(seed)
 
-        self.model = mujoco.MjModel.from_xml_path(str(self.xml_path))
+        self.policy_camera_modalities: dict[str, tuple[str, ...]] | None = None
+        if camera_rig_path is None:
+            self.model = mujoco.MjModel.from_xml_path(str(self.xml_path))
+            self.primary_camera = primary_camera or "robot0_robotview"
+            self.save_camera_name = self.primary_camera
+        else:
+            self.model, self.policy_camera_modalities = load_camera_rig(self.xml_path, camera_rig_path)
+            self.primary_camera = primary_camera or "chest_d435"
+            if "rgb" not in self.policy_camera_modalities.get(self.primary_camera, ()):
+                raise ValueError(f"The primary camera {self.primary_camera!r} must be enabled for policy RGB")
+            self.save_camera_name = "robot0_robotview"
         self.model.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
         # The motor thread owns the only stepped state. Task reads and renders
         # use a snapshot so the renderer never blocks the physics step.
@@ -380,6 +281,7 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         self.data = mujoco.MjData(self.model)
 
         self._base_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "base_Link")
+        self._left_wrist_id = self.model.body("wrist_roll_L_Link").id
         self._cube_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "red_cube")
         self._cube_jnt_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, "red_cube_joint")
         self._cube_qpos_adr = int(self.model.jnt_qposadr[self._cube_jnt_id])
@@ -428,7 +330,6 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         self._record_stride = 2  # approximately 20 frames per second during motion
 
         self._joint_qpos = np.array([self.model.joint(name).qposadr[0] for name in PROTOCOL_JOINT_NAMES])
-        self._left_joint_dofs = np.array([self.model.joint(name).dofadr[0] for name in PROTOCOL_JOINT_NAMES[:7]])
         self._motor_data.qpos[self._joint_qpos] = DEFAULT_HOME_Q16
         self._reset_cube(self._motor_data)
         mujoco.mj_forward(self.model, self._motor_data)
@@ -440,7 +341,10 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         self._physics_stop = threading.Event()
         self._physics_thread: threading.Thread | None = None
         self._physics_error: Exception | None = None
-        self._table_contact_feedback = _TableContactFeedback(self.model)
+        self._contact_observer = contact_observer
+        self._contact_observer_started = False
+        self._servoj_action_active = False
+        self._official_contact_guard: _ServoJOfficialContact | None = None
         self._gripper_trace: _GripperTrace | None = None
         self._state_spec = mujoco.mjtState.mjSTATE_INTEGRATION
         self._state_buffer = np.empty(mujoco.mj_stateSize(self.model, self._state_spec))
@@ -481,11 +385,17 @@ class Tron2CubeLiftLowLevel(BaseEnv):
                         self._motor.apply_control()
                         target_q = self._apply_gripper_control(self._motor_data)
                         mujoco.mj_step(self.model, self._motor_data)
-                        self._table_contact_feedback.sample(self._motor_data)
+                        self._physics_step_hook(self._motor_data)
                         trace = self._gripper_trace
                         if trace is not None and trace.enabled:
                             trace.sample_if_due(self._motor_data, target_q)
-                        self._motor.publish_state_if_due()
+                        if self._contact_observer_started:
+                            observer = self._contact_observer
+                            assert observer is not None
+                            self._motor.publish_state_if_due(feedback_sink=observer.submit)
+                            self._sample_official_contact()
+                        else:
+                            self._motor.publish_state_if_due()
                 deadline += dt
                 now = time.monotonic()
                 if now - deadline > 0.05:
@@ -495,6 +405,9 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         except Exception as exc:
             self._physics_error = exc
             self._physics_stop.set()
+
+    def _physics_step_hook(self, data: mujoco.MjData) -> None:
+        """Sample a finished physics step while the physics lock is held."""
 
     def _ensure_connected(self) -> None:
         self.start_motor_loop()
@@ -551,57 +464,138 @@ class Tron2CubeLiftLowLevel(BaseEnv):
 
     # ----------------------- High-Level Motion Primitives -----------------------
 
-    @contextmanager
-    def servoj_table_contact_guard(self) -> Iterator[_ServoJTableContact]:
-        """Monitor only this left-arm ServoJ action, including its settling time."""
-        guard = _ServoJTableContact(self._joint_qpos, self._left_joint_dofs)
-        tracker = self._table_contact_feedback
+    def start_servoj_contact_observer(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        """Start after reset and wait for a fresh calibrated result while stationary."""
+        observer = self._contact_observer
+        if observer is None:
+            raise RuntimeError("No official TRON2 collision observer is configured")
+        self._ensure_connected()
+        observer.start()
         with self._physics_lock:
-            if tracker.servoj is not None:
+            self._contact_observer_started = True
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            self._check_physics()
+            _, observation, error = observer.snapshot()
+            if error is not None:
+                raise RuntimeError(error)
+            if observation is not None and observation.state == 2:
+                return {
+                    "state": observation.state,
+                    "feedback_sequence": observation.feedback.sequence,
+                    "sim_time_s": observation.feedback.sim_time_s,
+                }
+            time.sleep(0.01)
+        raise TimeoutError("The TRON2 collision observer did not calibrate before motion")
+
+    def _left_tcp_base(self, data: mujoco.MjData) -> list[float]:
+        wrist_rotation = data.xmat[self._left_wrist_id].reshape(3, 3)
+        tcp_world = data.xpos[self._left_wrist_id] + wrist_rotation @ LEFT_WRIST_TO_TCP_M
+        base_rotation = data.xmat[self._base_id].reshape(3, 3)
+        return (base_rotation.T @ (tcp_world - data.xpos[self._base_id])).tolist()
+
+    def _sample_official_contact(self) -> None:
+        guard = self._official_contact_guard
+        if guard is None:
+            return
+        observer = self._contact_observer
+        assert observer is not None
+        feedback, observation, error = observer.snapshot()
+        if feedback is None or observation is None:
+            error = error or "The TRON2 collision observer feedback is unavailable"
+            if not guard.detected.is_set():
+                guard.trigger = {
+                    "source": "official", "observer_error": error,
+                    "wall_monotonic_s": time.monotonic(),
+                    "tcp_base_m": self._left_tcp_base(self._motor_data),
+                }
+                guard.detected.set()
+            guard.speed_low_since_s = None
+            guard.latest = {"stationary": False, "observer_released": False, "observer_error": error}
+            return
+        if error is None and observation.state in (1, 3, 90, 99):
+            error = f"The TRON2 collision observer became unavailable (state {observation.state})"
+        if not guard.detected.is_set():
+            if error is None and not observation.hit_left:
+                return
+            observed = observation.feedback
+            guard.trigger = {
+                "source": "official", "state": observation.state, "edge": observation.edge,
+                "hit_left": observation.hit_left, "hit_right": observation.hit_right,
+                "left_force_n": observation.left_force_n, "right_force_n": observation.right_force_n,
+                "feedback_sequence": observed.sequence, "sim_time_s": observed.sim_time_s,
+                "feedback_wall_monotonic_s": observed.wall_monotonic_s,
+                "wall_monotonic_s": time.monotonic(),
+                "q16_rad": feedback.q.tolist(),
+                "tcp_base_m": self._left_tcp_base(self._motor_data),
+            }
+            if error is not None:
+                guard.trigger["observer_error"] = error
+            guard.detected.set()
+        speed = float(np.max(np.abs(feedback.v[:7])))
+        now = feedback.sim_time_s
+        if not np.isfinite(speed) or speed > 0.025:
+            guard.speed_low_since_s = None
+        elif guard.speed_low_since_s is None:
+            guard.speed_low_since_s = now
+        guard.latest = {
+            "sim_time_s": now,
+            "max_left_joint_speed_rad_s": speed,
+            "stationary": guard.speed_low_since_s is not None
+            and now - guard.speed_low_since_s + 1e-12 >= _SERVOJ_HOLD_DWELL_S,
+            "observer_released": error is None and not observation.hit_left,
+            "observer_error": error,
+        }
+
+    @contextmanager
+    def servoj_contact_guard(self) -> Iterator[_ServoJOfficialContact | None]:
+        """Monitor the left-arm ServoJ action and settling with the configured observer."""
+        observer = self._contact_observer
+        guard = None
+        with self._physics_lock:
+            if self._servoj_action_active:
                 raise RuntimeError("A left-arm ServoJ action is already active")
-            tracker.servoj = guard
+            if observer is not None:
+                feedback, observation, error = observer.snapshot()
+                if error is not None or feedback is None or observation is None or observation.state != 2:
+                    raise RuntimeError(error or "The TRON2 collision observer is not ready")
+                guard = _ServoJOfficialContact()
+                self._official_contact_guard = guard
+            self._servoj_action_active = True
         try:
             yield guard
         finally:
             with self._physics_lock:
-                if tracker.servoj is guard:
-                    tracker.servoj = None
+                self._official_contact_guard = None
+                self._servoj_action_active = False
 
-    def finish_servoj_without_contact(self, guard: _ServoJTableContact) -> bool:
-        """Disarm and decide completion atomically with the last physics sample."""
+    def finish_servoj_without_contact(self, guard: _ServoJOfficialContact) -> bool:
+        """Disarm and decide completion atomically with the most recent observation."""
         with self._physics_lock:
+            if self._official_contact_guard is not guard:
+                raise RuntimeError("The TRON2 ServoJ contact guard is no longer active")
+            self._sample_official_contact()
             if guard.detected.is_set():
                 return False
-            self._table_contact_feedback.servoj = None
+            self._official_contact_guard = None
             return True
 
-    def servoj_contact_state(self, guard: _ServoJTableContact) -> dict[str, Any]:
-        """Read force, joint speed, and TCP in base_Link after the hold request."""
+    def servoj_contact_state(self, guard: _ServoJOfficialContact) -> dict[str, Any]:
+        """Read the configured observer's feedback and TCP after a hold."""
         with self._physics_lock:
-            tcp = self._table_contact_feedback.left_tcp_base(self._motor_data)
-            return {**guard.latest, "tcp_base_m": tcp}
+            return {**guard.latest, "tcp_base_m": self._left_tcp_base(self._motor_data)}
 
-    def servoj_hold_target_received(self, target: np.ndarray, sent_after_s: float) -> bool:
-        return self._motor.position_target_matches(target, received_after_s=sent_after_s, tolerance_rad=0.001)
-
-    @contextmanager
-    def motion_feedback(self, stage: str) -> Iterator[None]:
-        """Report table contact once per link after the action phase, outside the physics thread."""
-        tracker = self._table_contact_feedback
-        summary: dict[int, tuple[float, int]] = {}
+    def servoj_hold_target(self, guard: _ServoJOfficialContact) -> np.ndarray:
         with self._physics_lock:
-            previous, previous_loaded = tracker.summary, tracker.loaded
-            tracker.summary = summary
-            tracker.loaded = False
-        try:
-            yield
-        finally:
-            with self._physics_lock:
-                tracker.summary = previous
-                tracker.loaded = previous_loaded
-            for body, (peak, steps) in sorted(summary.items()):
-                print(f"[TRON2] TABLE_CONTACT stage={stage} link={self.model.body(body).name} "
-                      f"peak_normal_force_n={peak:.3f} loaded_duration_s={steps * self.model.opt.timestep:.3f}")
+            if self._official_contact_guard is not guard or self._contact_observer is None:
+                raise RuntimeError("The TRON2 ServoJ contact guard is no longer active")
+            feedback, _, _ = self._contact_observer.snapshot()
+            if feedback is None:
+                raise RuntimeError("No motor feedback is available for the ServoJ hold")
+            return feedback.q.copy()
+
+    def servoj_hold_target_match_time(self, target: np.ndarray, sent_after_s: float) -> float | None:
+        return self._motor.position_target_match_time(target, received_after_s=sent_after_s, tolerance_rad=0.001)
 
     def move_home(self, duration_sec: float = 2.5) -> dict[str, Any]:
         """Move both arms to official safe home pose (MoveJ) and open grippers."""
@@ -682,7 +676,7 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         self._step_count += 1
 
     def move_left_joint_path(self, path: np.ndarray, duration_sec: float) -> bool:
-        """Follow a joint path. Stop on controller rejection or a timeout against the table."""
+        """Follow a joint path and stop if a waypoint is rejected or times out."""
         self._ensure_connected()
         for waypoint, left in enumerate(path[1:], start=1):
             q = self._read_arm_joints()
@@ -698,16 +692,11 @@ class Tron2CubeLiftLowLevel(BaseEnv):
             while np.max(np.abs((measured := self._read_arm_joints()[:7]) - left)) > 0.015:
                 if time.monotonic() >= deadline:
                     joint = int(np.argmax(np.abs(measured - left)))
-                    with self._physics_lock:
-                        loaded = self._table_contact_feedback.loaded
                     detail = (f"waypoint={waypoint}/{len(path) - 1} joint={PROTOCOL_JOINT_NAMES[joint]} "
                               f"target_rad={left[joint]:.4f} measured_rad={measured[joint]:.4f}")
-                    if loaded:
-                        print(f"[TRON2] WAYPOINT_NOT_REACHED {detail} stopped_under_table_load=True")
-                        self._step_count += 1
-                        return False
-                    print(f"[TRON2] WAYPOINT_SETTLE_WARNING {detail} continuing_from_measured_pose=True")
-                    break
+                    print(f"[TRON2] WAYPOINT_NOT_REACHED {detail}")
+                    self._step_count += 1
+                    return False
                 self._wait_and_record(0.12)
         self._step_count += 1
         return True
@@ -730,10 +719,17 @@ class Tron2CubeLiftLowLevel(BaseEnv):
     # ----------------------- Camera & Observation Helpers -----------------------
 
     def _get_camera_obs(self, cam_name: str, *, data: mujoco.MjData | None = None) -> dict[str, Any]:
+        modalities = ("rgb", "depth")
+        if self.policy_camera_modalities is not None:
+            if cam_name not in self.policy_camera_modalities:
+                raise ValueError(f"Camera {cam_name!r} is unavailable to the policy")
+            modalities = self.policy_camera_modalities[cam_name]
         if data is None:
             data = self._observation_data()
         renderer = self._ensure_renderer()
         cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, cam_name)
+        if cam_id < 0:
+            raise ValueError(f"Unknown TRON2 camera {cam_name!r}")
 
         fovy_rad = np.deg2rad(self.model.cam_fovy[cam_id])
         fy = 0.5 * self._render_height / np.tan(0.5 * fovy_rad)
@@ -756,15 +752,17 @@ class Tron2CubeLiftLowLevel(BaseEnv):
 
         renderer.disable_depth_rendering()
         renderer.update_scene(data, camera=cam_name)
-        rgb = renderer.render().copy()
-
-        renderer.enable_depth_rendering()
-        renderer.update_scene(data, camera=cam_name)
-        depth = renderer.render().astype(np.float32)[:, :, None].copy()
-        renderer.disable_depth_rendering()
+        images = {"rgb": renderer.render().copy()}
+        if "depth" in modalities:
+            renderer.enable_depth_rendering()
+            try:
+                renderer.update_scene(data, camera=cam_name)
+                images["depth"] = renderer.render().astype(np.float32)[:, :, None].copy()
+            finally:
+                renderer.disable_depth_rendering()
 
         return {
-            "images": {"rgb": rgb, "depth": depth},
+            "images": images,
             "intrinsics": K,
             "pose_mat": pose_mat,
             "pose": pose_7d,
@@ -831,7 +829,7 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         if not self.privileged or self.enable_render:
             cam_obs = self._get_camera_obs(self.primary_camera, data=data)
             obs[self.primary_camera] = cam_obs
-            if self.primary_camera != "robot0_robotview":
+            if self.policy_camera_modalities is None and self.primary_camera != "robot0_robotview":
                 obs["robot0_robotview"] = cam_obs
         return obs
 
@@ -922,9 +920,18 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         self._frame_buffer.append(renderer.render().copy())
 
     def render(self, mode: str = "rgb_array") -> np.ndarray:  # type: ignore[override]
+        camera = self.save_camera_name if self.policy_camera_modalities is None else self.primary_camera
+        return self._render_camera_rgb(camera)
+
+    def render_wrist(self) -> np.ndarray | None:
+        if self.policy_camera_modalities is None or "rgb" not in self.policy_camera_modalities.get("wrist_left", ()):
+            return None
+        return self._render_camera_rgb("wrist_left")
+
+    def _render_camera_rgb(self, camera: str) -> np.ndarray:
         renderer = self._ensure_renderer()
         renderer.disable_depth_rendering()
-        renderer.update_scene(self._observation_data(), camera=self.save_camera_name)
+        renderer.update_scene(self._observation_data(), camera=camera)
         return renderer.render().copy()
 
     def close(self) -> None:
@@ -938,6 +945,8 @@ class Tron2CubeLiftLowLevel(BaseEnv):
                 self._physics_thread = None
             self._motor.close()
         finally:
+            if self._contact_observer is not None:
+                self._contact_observer.close()
             if self._renderer is not None:
                 self._renderer.close()
                 self._renderer = None

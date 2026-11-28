@@ -197,6 +197,7 @@ extend-exclude = [
 
 
 [tool.setuptools.package-data]
+"capx.integrations.tron2" = ["tron2_camera_rig.json"]
 "capx.envs" = [
   "assets/ur5_pick_place/*.xml",
   "assets/ur5_pick_place/ur5e/*.obj",

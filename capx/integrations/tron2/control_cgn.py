@@ -327,13 +327,11 @@ class Tron2ControlCgnOnlyApi(Tron2LeftMotionApi):
 
     def open_gripper_left(self) -> None:
         """Open the left parallel gripper fully (~7.5 cm)."""
-        with self._env.motion_feedback("open"):
-            self._env.set_gripper("left", 1.0)
+        self._env.set_gripper("left", 1.0)
 
     def close_gripper_left(self) -> None:
         """Close the left parallel gripper smoothly to clamp an object."""
-        with self._env.motion_feedback("close"):
-            self._env.set_gripper("left", 0.0)
+        self._env.set_gripper("left", 0.0)
 
     def open_gripper_right(self) -> None:
         """Open the right parallel gripper fully (~7.5 cm)."""

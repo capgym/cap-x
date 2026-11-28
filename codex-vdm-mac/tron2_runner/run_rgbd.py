@@ -1,6 +1,7 @@
 """Run the paired, no-CGN TRON2 evaluation through the stock launcher."""
 
 import os
+from functools import partial
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -27,6 +28,34 @@ def evaluate_with_dashboard(cli, model_url, vdm_url):
     return stock_evaluate(cli, model_url, vdm_url)
 
 
+def configure_camera_rig(task, task_class):
+    from capx.envs.base import register_env
+    from capx.envs.simulators.tron2_cube_lift import Tron2CubeLiftLowLevel
+    from capx.integrations.tron2.cameras import DEFAULT_RIG_PATH
+    from capx.utils import launch_utils
+
+    low_level = Tron2CubeLiftLowLevel
+    if task == "cube-stack":
+        from cube_stack import Tron2CubeStackLowLevel
+
+        low_level = Tron2CubeStackLowLevel
+    name = f"tron2_{task.replace('-', '_')}_onboard"
+    rig_path = os.getenv("CAPX_TRON2_CAMERA_RIG", str(DEFAULT_RIG_PATH))
+    register_env(name, partial(low_level, camera_rig_path=rig_path))
+    stock_load_config = launch_utils._load_config
+
+    def load_config(args):
+        env_factory, config, api_servers = stock_load_config(args)
+        env_factory["_target_"] = f"rgbd_tasks.{task_class.__name__}"
+        env_factory["cfg"]["low_level"] = name
+        if task == "cube-stack":
+            env_factory["cfg"]["multi_turn_prompt"] = task_class.multi_turn_prompt
+        config["use_wrist_camera"] = config["use_visual_feedback"] or config["use_img_differencing"]
+        return env_factory, config, api_servers
+
+    launch_utils._load_config = load_config
+
+
 stock_evaluate = run_tron2_model._evaluate
 
 
@@ -36,7 +65,7 @@ def main() -> int:
 
     import yaml
     import rgbd_no_cgn_api  # Registers the same RGB-D API used by v1.
-    from rgbd_tasks import Tron2CubeLiftRgbdCodeEnv
+    from rgbd_tasks import Tron2CubeLiftRgbdCodeEnv, Tron2CubeStackRgbdCodeEnv
     from trial_telemetry import record_trial
 
     if any(arg.split("=")[0] == "--candidate-file" for arg in sys.argv[1:]):
@@ -44,18 +73,26 @@ def main() -> int:
     variant = os.environ["CAPX_PROMPT_VARIANT"]
     if variant not in {"v1", "v2"}:
         raise ValueError(f"Unknown prompt variant {variant!r}")
+    task = os.environ.get("CAPX_TRON2_TASK", "cube-lift")
+    if task == "cube-lift":
+        task_class = Tron2CubeLiftRgbdCodeEnv
+    elif task == "cube-stack":
+        task_class = Tron2CubeStackRgbdCodeEnv
+    else:
+        raise ValueError(f"Unknown TRON2 task {task!r}")
+    configure_camera_rig(task, task_class)
     root = Path(__file__).resolve().parent
     if variant == "v2":
-        Tron2CubeLiftRgbdCodeEnv.prompt += (root / "v2_spec.txt").read_text(encoding="utf-8")
+        task_class.prompt += (root / "v2_spec.txt").read_text(encoding="utf-8")
     profiles = {}
     for tier in ("M1", "M2", "M3"):
         path = root / "profiles" / f"{tier}.yaml"
         config = yaml.safe_load(path.read_text(encoding="utf-8"))
         servers = [item["_target_"] for item in config["api_servers"]]
-        task = config["env"]["cfg"]
+        task_config = config["env"]["cfg"]
         if servers != ["capx.serving.launch_sam3_server.main"]:
             raise ValueError(f"Expected only SAM3 in {path}")
-        if task.get("privileged") or task["apis"] != ["Tron2RgbdNoCgnHighApi"]:
+        if task_config.get("privileged") or task_config["apis"] != ["Tron2RgbdNoCgnHighApi"]:
             raise ValueError(f"Unexpected policy API in {path}")
         profiles[tier] = os.path.relpath(path, Path.cwd() / "env_configs/tron2")
     run_tron2_model._PROFILES = profiles

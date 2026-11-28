@@ -211,11 +211,21 @@ class Tron2MotorSim:
         self, target: np.ndarray, *, received_after_s: float, tolerance_rad: float,
     ) -> bool:
         """Check a fresh controller position command in protocol order."""
+        return self.position_target_match_time(
+            target, received_after_s=received_after_s, tolerance_rad=tolerance_rad,
+        ) is not None
+
+    def position_target_match_time(
+        self, target: np.ndarray, *, received_after_s: float, tolerance_rad: float,
+    ) -> float | None:
+        """Return arrival time of a matching current motor command, if fresh."""
         with self._command_lock:
             command = self._command
-        return bool(command is not None and command.received_at >= received_after_s
+            if (command is not None and command.received_at >= received_after_s
                     and command.q_des.shape == target.shape
-                    and np.max(np.abs(command.q_des - target)) <= tolerance_rad)
+                    and np.max(np.abs(command.q_des - target)) <= tolerance_rad):
+                return command.received_at
+            return None
 
     def start(self) -> None:
         if self._started:
@@ -277,7 +287,10 @@ class Tron2MotorSim:
             torque[:size] += command.kp[:size] * (command.q_des - positions)
         self._data.ctrl[self._motor_ids] = np.clip(torque, self._lower, self._upper)
 
-    def publish_state_if_due(self, *, clock_time_sec: float | None = None) -> bool:
+    def publish_state_if_due(
+        self, *, clock_time_sec: float | None = None,
+        feedback_sink: Callable[[float, np.ndarray, np.ndarray, np.ndarray, int], None] | None = None,
+    ) -> bool:
         """Publish current feedback at physics or startup clock deadlines."""
         if not self._started:
             raise RuntimeError("TRON2 motor simulation is not started")
@@ -288,12 +301,12 @@ class Tron2MotorSim:
         if elapsed < 0:
             return False
 
-        self._transport.publish(
-            self._data.qpos[self._qpos_ids],
-            self._data.qvel[self._dof_ids],
-            self._data.qfrc_actuator[self._dof_ids],
-            self._state_count,
-        )
+        q = self._data.qpos[self._qpos_ids]
+        v = self._data.qvel[self._dof_ids]
+        tau = self._data.qfrc_actuator[self._dof_ids]
+        self._transport.publish(q, v, tau, self._state_count)
+        if feedback_sink is not None:
+            feedback_sink(now, q, v, tau, self._state_count)
         self._last_state_time = now
         self._next_state_time += (math.floor(elapsed / self._state_period) + 1) * self._state_period
         self._state_count += 1

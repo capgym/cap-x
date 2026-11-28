@@ -17,6 +17,8 @@ from capx.integrations.vision.sam3 import init_sam3
 
 
 CAMERAS = ("robot0_robotview", "chest_d435")
+_CHEST_CAMERA = "chest_d435"
+_WRIST_CAMERA = "wrist_left"
 # Measured displacement from the official TCP origin to the center of the
 # opposing broad pad faces at 50 mm opening, expressed in TCP coordinates.
 _PAD_CENTER_TCP_M = np.array([0.00214, 0.0, -0.01509])
@@ -113,7 +115,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         self._segment_text = init_sam3()
 
     def functions(self) -> dict[str, Callable[..., Any]]:
-        return {
+        functions = {
             "observe_object": self.observe_object,
             "make_grasp_pose": self.make_grasp_pose,
             "get_left_ee_pose": self.get_left_ee_pose,
@@ -122,6 +124,25 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
             "open_gripper_left": self.open_gripper_left,
             "close_gripper_left": self.close_gripper_left,
         }
+        if "rgb" in self._camera_modalities().get(_WRIST_CAMERA, ()):
+            functions["observe_wrist_object"] = self.observe_wrist_object
+        return functions
+
+    def _camera_modalities(self) -> dict[str, tuple[str, ...]]:
+        return getattr(self._env, "policy_camera_modalities", None) or {}
+
+    def _segment_best(self, rgb: np.ndarray, object_name: str) -> tuple[np.ndarray, float]:
+        if not isinstance(object_name, str) or not object_name.strip():
+            raise ValueError("object_name must be a nonempty SAM3 text prompt")
+        detections = [item for item in self._segment_text(rgb, text_prompt=object_name)
+                      if np.isfinite(float(item["score"]))]
+        if not detections:
+            raise ValueError("SAM3 found no mask with a finite score")
+        best = max(detections, key=lambda item: float(item["score"]))
+        mask = np.asarray(best["mask"], dtype=bool).squeeze()
+        if mask.shape != rgb.shape[:2]:
+            raise ValueError(f"SAM3 mask {mask.shape} and RGB image {rgb.shape[:2]} must align")
+        return mask, float(best["score"])
 
     def get_left_ee_pose(self) -> tuple[np.ndarray, np.ndarray]:
         """Return the left tool origin (TCP) position and WXYZ orientation in base_Link.
@@ -131,12 +152,14 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         """
         return super().get_left_ee_pose()
 
-    def observe_object(self, object_name: str, cameras: tuple[str, ...] = CAMERAS) -> dict[str, Any]:
+    def observe_object(self, object_name: str, cameras: tuple[str, ...] | str | None = None) -> dict[str, Any]:
         """Segment an object on synchronized metric RGB-D views and estimate visible 3D bounds.
 
         Args:
             object_name: Text prompt for SAM3 segmentation.
-            cameras: Distinct names from robot0_robotview and chest_d435.
+            cameras: Distinct RGB-D camera names. With the chest/wrist rig
+                configured, this defaults to chest_d435. The fallback rig
+                uses robot0_robotview and chest_d435.
 
         Returns:
             A dictionary with ok, frame (base_Link), and views. If ok is True,
@@ -150,10 +173,17 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         """
         if not isinstance(object_name, str) or not object_name.strip():
             raise ValueError("object_name must be a nonempty SAM3 text prompt")
+        modalities = self._camera_modalities()
+        rgbd_cameras = (
+            tuple(camera for camera, modes in modalities.items() if "depth" in modes)
+            if modalities else CAMERAS
+        )
+        if cameras is None:
+            cameras = (_CHEST_CAMERA,) if modalities else CAMERAS
         if isinstance(cameras, str):
             cameras = (cameras,)
-        if not cameras or any(camera not in CAMERAS for camera in cameras) or len(set(cameras)) != len(cameras):
-            raise ValueError(f"Choose distinct RGB-D cameras from {CAMERAS}")
+        if not cameras or any(camera not in rgbd_cameras for camera in cameras) or len(set(cameras)) != len(cameras):
+            raise ValueError(f"Choose distinct RGB-D cameras from {rgbd_cameras}")
 
         reports = []
         result = {"frame": "base_Link", "source": "sam3_mask_rgbd", "views": reports}
@@ -169,12 +199,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
             report = {"camera": camera}
             reports.append(report)
             try:
-                detections = [item for item in self._segment_text(view["images"]["rgb"], text_prompt=object_name)
-                              if np.isfinite(float(item["score"]))]
-                if not detections:
-                    raise ValueError("SAM3 found no mask with a finite score")
-                best = max(detections, key=lambda item: float(item["score"]))
-                mask = np.asarray(best["mask"], dtype=bool).squeeze()
+                mask, score = self._segment_best(view["images"]["rgb"], object_name)
                 points = _masked_points_base(view, mask)
                 stats = _visible_bounds(points)
                 background = _masked_points_base(view, binary_dilation(mask, iterations=10) & ~mask)
@@ -182,7 +207,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
                 report.update(ok=False, reason=str(exc))
                 continue
             clouds.append(points)
-            report.update(ok=True, sam3_score=float(best["score"]), mask_pixels=int(mask.sum()), **stats)
+            report.update(ok=True, sam3_score=score, mask_pixels=int(mask.sum()), **stats)
             report["nearby_background_z_m"] = float(np.median(background[:, 2])) if len(background) else None
             if len(background):
                 background_z.append(background[:, 2])
@@ -193,6 +218,39 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
             "ok": True,
             **_visible_bounds(np.concatenate(clouds)),
             "nearby_background_z_m": float(np.median(np.concatenate(background_z))) if background_z else None,
+        }
+
+    def observe_wrist_object(self, object_name: str) -> dict[str, Any]:
+        """Find a visible object in a fresh left-wrist RGB frame using SAM3.
+
+        Print the result to review it alongside the image after a motion.
+        If ok is True, center_xy_px contains the median mask pixel, and
+        bbox_xyxy_px contains the mask bounds with the right and bottom edges
+        excluded. Pixels start at the top left. image_size_wh_px reports width
+        and height. The result describes 2D visibility. Use observe_object for
+        metric positions in base_Link.
+        """
+        if "rgb" not in self._camera_modalities().get(_WRIST_CAMERA, ()):
+            raise ValueError(f"{_WRIST_CAMERA} RGB is unavailable in this camera rig")
+        result = {"camera": _WRIST_CAMERA, "source": "sam3_mask_rgb"}
+        try:
+            snapshot = self._env._observation_data()
+            view = self._env._get_camera_obs(_WRIST_CAMERA, data=snapshot)
+            rgb = view["images"]["rgb"]
+            mask, score = self._segment_best(rgb, object_name)
+            y, x = np.nonzero(mask)
+            if not len(x):
+                raise ValueError("SAM3 mask is empty")
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            return {**result, "ok": False, "reason": str(exc)}
+        return {
+            **result,
+            "ok": True,
+            "sam3_score": score,
+            "mask_pixels": len(x),
+            "image_size_wh_px": [rgb.shape[1], rgb.shape[0]],
+            "center_xy_px": [float(np.median(x)), float(np.median(y))],
+            "bbox_xyxy_px": [int(x.min()), int(y.min()), int(x.max()) + 1, int(y.max()) + 1],
         }
 
     @staticmethod
@@ -296,8 +354,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
 
     def open_gripper_left(self) -> None:
         """Open the left parallel gripper fully."""
-        with self._env.motion_feedback("open"):
-            self._env.set_gripper("left", 1.0)
+        self._env.set_gripper("left", 1.0)
 
     def close_gripper_left(self) -> None:
         """Command closure and log the measured inner jaw gap in millimeters.
@@ -305,8 +362,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         Returns None. The gap measures jaw separation. Verify object motion
         separately to confirm a grasp.
         """
-        with self._env.motion_feedback("close"):
-            self._env.set_gripper("left", 0.0)
+        self._env.set_gripper("left", 0.0)
         aperture_mm = 1000.0 * _left_pad_aperture_m(self._env)
         print(f"[TRON2 RGB-D] LEFT_GRIPPER_APERTURE measured_aperture_mm={aperture_mm:.1f}")
 
