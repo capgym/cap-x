@@ -114,29 +114,47 @@ def _relayed_endpoint(socket_path: Path, host_url: str):
 
 def _check_vision_endpoint(
     model: str, url: str, api_key: str | None, declared_vlm: bool, *, reuse_verified: bool = False,
+    image_count: int = 1,
 ) -> None:
-    """Verify the endpoint handles inline RGB before enabling CaP-X vision feedback."""
+    """Verify inline RGB and the requested attachment count before vision feedback."""
     from capx.llm import VLM_MODELS
 
     if model not in VLM_MODELS and not declared_vlm:
         raise ValueError(f"Declare the vision-capable endpoint for {model!r} with --model-is-vlm or --vdm-model-is-vlm")
+    if not 1 <= image_count <= 4:
+        raise ValueError("The vision probe supports one to four images")
     if not reuse_verified:
         import requests
         from PIL import Image
 
-        with io.BytesIO() as image:
-            Image.new("RGB", (112, 112), color=(0, 210, 0)).save(image, format="PNG")
-            image_url = "data:image/png;base64," + base64.b64encode(image.getvalue()).decode("ascii")
+        colors = ((0, 210, 0), (210, 0, 0), (0, 0, 210), (210, 210, 0))
+        size = (112, 112) if image_count == 1 else (640, 480)
+        question = (
+            "What color fills this image? Answer using one English color word."
+            if image_count == 1 else
+            "What color fills the first image? Answer using one English color word."
+        )
+        content = [{"type": "text", "text": question}]
+        for color in colors[:image_count]:
+            with io.BytesIO() as image:
+                Image.new("RGB", size, color=color).save(image, format="PNG")
+                image_url = "data:image/png;base64," + base64.b64encode(image.getvalue()).decode("ascii")
+            content.append({"type": "image_url", "image_url": {"url": image_url}})
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         payload = {"model": model, "temperature": 0, "max_tokens": 512, "messages": [
-            {"role": "user", "content": [
-                {"type": "text", "text": "What color fills this image? Answer using one English color word."},
-                {"type": "image_url", "image_url": {"url": image_url}},
-            ]},
+            {"role": "user", "content": content},
         ]}
+        if image_count > 1:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         for _ in range(2):
             response = requests.post(url, headers=headers, timeout=200, json=payload)
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
+            except requests.HTTPError as exc:
+                raise ValueError(
+                    f"Vision endpoint for {model!r} rejected the {image_count}-image probe "
+                    f"(HTTP {response.status_code}): {response.text[:400]}"
+                ) from exc
             try:
                 answer = response.json()["choices"][0]["message"]["content"]
             except (ValueError, KeyError, IndexError, TypeError) as exc:

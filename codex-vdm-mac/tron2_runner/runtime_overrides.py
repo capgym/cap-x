@@ -44,7 +44,9 @@ class EvalFinder(MetaPathFinder):
         return spec
 
 
-def label_onboard_images(prompt: list[dict], image_url: str | None, wrist_url: str | None = None) -> None:
+def label_onboard_images(
+    prompt: list[dict], image_url: str | None, *, phase: str, wrist_url: str | None = None,
+) -> None:
     """Label the chest image and attach the current RGB wrist view for M2 feedback."""
     if image_url is None:
         return
@@ -52,17 +54,19 @@ def label_onboard_images(prompt: list[dict], image_url: str | None, wrist_url: s
     for index in range(len(content) - 1, -1, -1):
         part = content[index]
         if part["type"] == "image_url" and part["image_url"]["url"] == image_url:
-            content.insert(index, {"type": "text", "text": "RGB view from TRON2's chest camera."})
+            content.insert(index, {"type": "text", "text": f"{phase} RGB view from TRON2's chest camera."})
             if wrist_url is not None:
                 content[index + 2:index + 2] = [
-                    {"type": "text", "text": "RGB view from TRON2's left wrist camera."},
+                    {"type": "text", "text": f"{phase} RGB view from TRON2's left wrist camera."},
                     {"type": "image_url", "image_url": {"url": wrist_url}},
                 ]
             return
 
 
 _PAYLOAD_ANCHOR = '    headers = {"Content-Type": "application/json"}\n    if args.api_key:'
-_PAYLOAD_CONTROL = '''    if args.model == os.environ.get("CAPX_THINKING_CODE_MODEL"):
+_PAYLOAD_CONTROL = '''    matches_qwen = args.model == os.environ.get("CAPX_THINKING_CODE_MODEL")
+    is_coding_query = matches_qwen and args.server_url == os.environ.get("CAPX_TRON2_CODING_URL", args.server_url)
+    if is_coding_query:
         mode = os.environ["CAPX_THINKING_MODE"]
         if mode not in {"thinking_off", "thinking_on"}:
             raise ValueError(f"Invalid Qwen thinking mode: {mode}")
@@ -77,6 +81,9 @@ _PAYLOAD_CONTROL = '''    if args.model == os.environ.get("CAPX_THINKING_CODE_MO
             if isinstance(part, dict)
         )
         print(f"MODEL_INPUT model={args.model} images={images} max_tokens={args.max_tokens} thinking_budget={payload.get('thinking_token_budget')}", flush=True)
+    elif matches_qwen:
+        # The shared Qwen endpoint also serves short visual descriptions.
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     headers = {"Content-Type": "application/json"}
     if args.api_key:'''
 _USAGE_ANCHOR = "    body = response.json()\n    out = {}"
@@ -96,7 +103,7 @@ _USAGE_LOG = '''    body = response.json()
 
 _UNAVAILABLE_REASON = "Model response was truncated at its token limit without final code or a decision."
 _QUERY_RESULT_ANCHOR = '    return out  # type: ignore[return-value]'
-_QUERY_RESULT = '''    if args.model == os.environ.get("CAPX_THINKING_CODE_MODEL") and body.get("choices"):
+_QUERY_RESULT = '''    if is_coding_query and body.get("choices"):
         finish_reason = body["choices"][0].get("finish_reason")
         if finish_reason == "length" and not (out["content"] or "").strip():
             out["content"] = ""
@@ -165,11 +172,19 @@ def install() -> None:
              "from PIL import Image\n\nfrom model_feedback import compact_servoj_feedback\n"
              "from runtime_overrides import label_onboard_images\n", 1),
             ('        if initial_wrist_base64 is not None:\n            obs["full_prompt"][-1]["content"].append(',
-             '        label_onboard_images(obs["full_prompt"], initial_base64)\n'
+             '        label_onboard_images(obs["full_prompt"], initial_base64, phase="Initial")\n'
              '        if initial_wrist_base64 is not None:\n            obs["full_prompt"][-1]["content"].append(', 1),
+            ("Included below is an image from the robot's wrist camera.",
+             "Initial RGB view from TRON2's left wrist camera.", 1),
+            ("Main camera view:", "Initial chest camera (chest_d435):", 1),
+            ("Wrist camera view:", "Initial left wrist camera (wrist_left):", 1),
+            ("Previous state (main camera):", "Previous state (chest camera, chest_d435):", 1),
+            ("Current state (main camera):", "Current state (chest camera, chest_d435):", 1),
+            ("Previous state (wrist camera):", "Previous state (left wrist camera, wrist_left):", 1),
+            ("Current state (wrist camera):", "Current state (left wrist camera, wrist_left):", 1),
             ('    # Query model\n    multiturn_ensemble_entry = None',
              '    wrist_url = wrist_base64_history[-1] if use_wrist and wrist_base64_history else None\n'
-             '    label_onboard_images(decision_prompt, visual_feedback_base64, wrist_url)\n\n'
+             '    label_onboard_images(decision_prompt, visual_feedback_base64, phase="Current", wrist_url=wrist_url)\n\n'
              '    # Query model\n    multiturn_ensemble_entry = None', 1),
             ('        console_stdout=info_step["stdout"],\n        console_stderr=info_step["stderr"],',
              '        console_stdout=compact_servoj_feedback(info_step["stdout"]),\n'

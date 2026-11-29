@@ -14,6 +14,7 @@ import time
 
 
 PREFIX = "CAPX_EVENT\t"
+CODEX_VDM_MODEL = "openai/codex-cli-vdm"
 ACTION_LOG_MARKERS = ("[TRON2", "Code block", "budget_exhausted", "Traceback")
 
 
@@ -81,12 +82,14 @@ def run(args):
         event_path.touch()
         output = attempt / "data"
         tabletop = output / "tabletop.log"
-        vdm_token = sys.stdin.buffer.readline().decode().rstrip("\n")
         env = dict(os.environ)
         env.pop("TRON2_MODEL_API_KEY", None)
+        env.pop("TRON2_VDM_API_KEY", None)
         env.pop("CAPX_TRON2_CGN_CANDIDATES", None)
+        if args.tier == "M3" and args.vdm_model == CODEX_VDM_MODEL:
+            env["TRON2_VDM_API_KEY"] = sys.stdin.buffer.readline().decode().rstrip("\n")
         env.update(
-            TRON2_VDM_API_KEY=vdm_token, TRON2_DASHBOARD_EVENTS=str(event_path),
+            TRON2_DASHBOARD_EVENTS=str(event_path),
             TRON2_PYTHON=str(runner / "run_python"), TRON2_SDK_DIR=str(args.runtime / "sdk"),
             CAPX_PROMPT_VARIANT=args.variant, CAPX_THINKING_CODE_MODEL=args.model, CAPX_THINKING_MODE="thinking_on",
             CAPX_TRON2_TASK=args.task,
@@ -107,7 +110,7 @@ def run(args):
             command.append("--model-is-vlm")
         if args.tier == "M3":
             command.extend([
-                "--vdm-model", "openai/codex-cli-vdm", "--vdm-model-is-vlm", "--vdm-server-url", url.format(args.vdm_port),
+                "--vdm-model", args.vdm_model, "--vdm-model-is-vlm", "--vdm-server-url", url.format(args.vdm_port),
             ])
         if args.reuse_verified_vision:
             command.append("--reuse-verified-vision")
@@ -157,6 +160,7 @@ def main():
         parser.add_argument("--" + name, type=int, required=True)
     parser.add_argument("--jitter", type=float, required=True)
     parser.add_argument("--task", choices=("cube-lift", "cube-stack"), default="cube-lift")
+    parser.add_argument("--vdm-model", default=CODEX_VDM_MODEL)
     parser.add_argument("--reuse-verified-vision", action="store_true")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, signal.default_int_handler)

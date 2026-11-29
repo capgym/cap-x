@@ -204,10 +204,12 @@ def install_dashboard_tracing(args, stream=None, *, env_class=None, include_gras
 
         graspnet_plan = f"{SERVICE_URL}/plan"
 
-    models = {
-        args.server_url: "qwen",
-        args.visual_differencing_model_server_url: "codex",
-    }
+    endpoints = {args.server_url: ("qwen", "coding")}
+    vdm_url = args.visual_differencing_model_server_url
+    if vdm_url and vdm_url != args.server_url:
+        vdm_model = getattr(args, "visual_differencing_model", None) or "openai/codex-cli-vdm"
+        provider = "qwen" if vdm_model.lower().startswith("qwen/") else "codex"
+        endpoints[vdm_url] = (provider, "visual_differencing")
     secrets = {
         key for key in (
             getattr(args, "api_key", None),
@@ -272,9 +274,10 @@ def install_dashboard_tracing(args, stream=None, *, env_class=None, include_gras
     def traced_post(url, *positional, **options):
         if graspnet_plan is not None and url == graspnet_plan:
             return trace_graspnet(url, positional, options)
-        model = models.get(url)
-        if model is None:
+        endpoint = endpoints.get(url)
+        if endpoint is None:
             return original_post(url, *positional, **options)
+        model, role = endpoint
 
         request_id = uuid.uuid4().hex
         headers = options.get("headers") or {}
@@ -289,7 +292,7 @@ def install_dashboard_tracing(args, stream=None, *, env_class=None, include_gras
         # The stock policy caller includes this marker. The same endpoint also
         # gets a one-shot JSON color probe, which must remain non-streaming.
         template = payload.get("chat_template_kwargs") if isinstance(payload, dict) else None
-        streaming = (stream_qwen and model == "qwen" and isinstance(template, dict)
+        streaming = (stream_qwen and model == "qwen" and role == "coding" and isinstance(template, dict)
                      and "enable_thinking" in template and not payload.get("stream") and not options.get("stream"))
         if streaming:
             payload = payload | {
@@ -303,7 +306,7 @@ def install_dashboard_tracing(args, stream=None, *, env_class=None, include_gras
             else:
                 options["json"] = payload
             options.update(stream=True, allow_redirects=False)
-        emit(type="request", model=model, text="API request", request_id=request_id,
+        emit(type="request", model=model, role=role, text="API request", request_id=request_id,
              body=_redact(payload, request_secrets))
 
         try:
@@ -315,7 +318,7 @@ def install_dashboard_tracing(args, stream=None, *, env_class=None, include_gras
                     _ = response.content
             elif streaming:
                 delta_batch = _QwenDeltas(
-                    lambda **delta: emit(type="delta", model=model, request_id=request_id, **delta),
+                    lambda **delta: emit(type="delta", model=model, role=role, request_id=request_id, **delta),
                     request_secrets,
                 )
                 try:
@@ -333,13 +336,13 @@ def install_dashboard_tracing(args, stream=None, *, env_class=None, include_gras
                 response.headers["Content-Type"] = "application/json; charset=utf-8"
                 response.headers["Content-Length"] = str(len(response.content))
         except _QwenStreamError as error:
-            emit(type="reply", model=model, text="API stream error", request_id=request_id,
+            emit(type="reply", model=model, role=role, text="API stream error", request_id=request_id,
                  status="stream_error", body=str(error))
             raise
         except requests.exceptions.RequestException as error:
             status = (str(error.response.status_code) if streaming and error.response is not None
                       else "network_error")
-            emit(type="reply", model=model, text=type(error).__name__, request_id=request_id,
+            emit(type="reply", model=model, role=role, text=type(error).__name__, request_id=request_id,
                  status=status, body=_redact(str(error), request_secrets))
             raise
 
@@ -347,7 +350,7 @@ def install_dashboard_tracing(args, stream=None, *, env_class=None, include_gras
             body = response.json()
         except ValueError:
             body = response.text
-        emit(type="reply", model=model, text="API response", request_id=request_id,
+        emit(type="reply", model=model, role=role, text="API response", request_id=request_id,
              status=str(response.status_code), body=_redact(body, request_secrets))
         return response
 

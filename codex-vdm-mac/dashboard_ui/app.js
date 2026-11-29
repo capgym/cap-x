@@ -107,6 +107,14 @@ function imageButton(url, label) {
   return button;
 }
 
+function mediaPartUrl(part) {
+  return part?.image_url?.url ?? part?.image_url;
+}
+
+function inlineImage(url) {
+  return typeof url === "string" && /^data:image\/(?:jpe?g|png|webp|gif);base64,/i.test(url);
+}
+
 function appendMessageContent(parent, content) {
   if (typeof content === "string") {
     parent.append(node("div", "payload-text", content));
@@ -121,8 +129,8 @@ function appendMessageContent(parent, content) {
     if (typeof part?.text === "string") {
       parent.append(node("div", "payload-text", part.text));
     } else {
-      const url = part?.image_url?.url ?? part?.image_url;
-      if (typeof url === "string" && /^data:image\/(?:jpe?g|png|webp|gif);base64,/i.test(url)) {
+      const url = mediaPartUrl(part);
+      if (inlineImage(url)) {
         parent.append(imageButton(url, "请求图片 " + ++imageNumber));
       } else {
         parent.append(node("div", "payload-text", JSON.stringify(part, null, 2)));
@@ -137,31 +145,117 @@ function messageText(content) {
   return content.map((part) => part?.text ?? "").filter(Boolean).join("\n");
 }
 
-function promptPreview(body) {
-  const messages = body?.messages ?? body?.input;
-  const user = Array.isArray(messages) && messages.findLast((message) => message?.role === "user");
-  const firstParagraph = user && messageText(user.content).trim().split(/\n\s*\n/, 1)[0];
-  if (!firstParagraph) return "";
-  return firstParagraph.length > 240 ? firstParagraph.slice(0, 239) + "…" : firstParagraph;
+function excerpt(text, limit) {
+  const compact = text.trim().replace(/\s+/g, " ");
+  return compact.length > limit ? compact.slice(0, limit - 1).trimEnd() + "…" : compact;
 }
 
-function requestPurpose(body, model) {
-  const messages = body?.messages;
-  if (!Array.isArray(messages)) return "";
-  const system = messages.find((message) => message?.role === "system");
-  const text = messageText(system?.content);
-  if (model === "codex") {
-    if (promptPreview(body).startsWith("What color fills this image?")) return "连通检查";
-    if (text.includes("describes the initial state")) return "初始观察";
-    if (text.includes("describes the difference")) return "视觉差分";
+function requestMessages(body) {
+  const input = body?.messages ?? body?.input;
+  return Array.isArray(input) ? input : typeof input === "string" ? [{ role: "user", content: input }] : [];
+}
+
+function requestPurpose(event, model, messages) {
+  const user = messages.findLast((message) => message?.role === "user");
+  if (/^What color fills (?:this|the first) image\?/i.test(messageText(user?.content).trimStart())) return "连通检查";
+  if (event.role === "coding") return "编写代码";
+  const system = messageText(messages.find((message) => message?.role === "system")?.content);
+  if (system.includes("describes the initial state")) return "视觉观察 · 初始";
+  if (event.role === "visual_differencing" || /describes the difference|describe what happened/i.test(system)) {
+    return "视觉差分";
   }
-  if (model === "qwen" && promptPreview(body).startsWith("What color fills this image?")) return "连通检查";
-  return "";
+  return model === "qwen" ? "编写代码" : "";
 }
 
-function requestDetails(body) {
-  const messages = body?.messages ?? body?.input;
-  if (!Array.isArray(messages)) return null;
+function requestSummary(messages, purpose) {
+  const inputs = messages.filter((message) => message?.role === "user").map((message) => messageText(message.content));
+  const latest = inputs.at(-1) ?? "";
+  const taskLine = [...latest.matchAll(/^\s*Task(?: goal)?:[ \t]*(.+)/gim)].at(-1)?.[1];
+  const task = taskLine || (inputs[0] ?? "").trim().split(/\n\s*\n/, 1)[0];
+  const rows = task ? [[purpose === "连通检查" ? "提问" : "任务", excerpt(task, 170)]] : [];
+  if (purpose === "视觉差分" || purpose === "视觉观察 · 初始") {
+    const instruction = latest.match(/^Describe (?:the (?:initial state|difference)|what happened)[^\n]*/im)?.[0];
+    if (instruction) rows.push(["观察要求", excerpt(instruction, 210)]);
+    return rows;
+  }
+  const outputs = [...latest.matchAll(/Console (?:stdout|stderr):\s*\n```[^\n]*\n([\s\S]*?)\n```/gi)];
+  const outputLines = outputs.flatMap((match) => match[1].split("\n").map((line) => line.trim()).filter(Boolean));
+  const motion = outputLines.filter((line) => /MOTION_ABORTED|STOPPED_ON_CONTACT|TCP_AFTER_REJECTION|reached=|\breject(?:ed|ion)\b|\b(?:Error|Exception):/i.test(line));
+  const lastOutput = (motion.length ? motion : outputLines).at(-1);
+  if (lastOutput) rows.push(["最新执行反馈", excerpt(lastOutput, 210)]);
+
+  const visual = [...latest.matchAll(/(?:The initial state of the environment is described as follows|Included below is (?:the observed differences|a description of the robot's execution))[^\n]*:\s*\n([\s\S]*?)(?=\nBased on the code output|\nTask:|$)/gi)].at(-1)?.[1];
+  if (visual?.trim()) rows.push(["视觉观察文本", excerpt(visual, 210)]);
+  return rows;
+}
+
+function requestMedia(messages, purpose) {
+  const images = [];
+  let videos = 0;
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) continue;
+    const initialPhase = purpose === "视觉观察 · 初始" ? "初始" : "";
+    let phase = initialPhase;
+    let adjacentText = "";
+    let adjacentPhase = "";
+    for (const part of message.content) {
+      if (typeof part?.text === "string") {
+        adjacentText = part.text.trim().split("\n").at(-1) ?? "";
+        const state = adjacentText.toLowerCase().match(/^(initial|previous|current)\b|\bimage of the (initial|previous|current) state\b/);
+        adjacentPhase = { initial: "初始", previous: "上一帧", current: "当前" }[state?.[1] ?? state?.[2]] ?? "";
+        if (adjacentPhase) phase = adjacentPhase;
+        continue;
+      }
+      const url = mediaPartUrl(part);
+      if (typeof url !== "string" && part?.type !== "input_image") continue;
+      if (typeof url === "string" && /^data:video\//i.test(url)) {
+        videos += 1;
+        adjacentText = adjacentPhase = "";
+        continue;
+      }
+      const cameraText = part?.camera ?? adjacentText;
+      const camera = /wrist_left|left[ -]wrist/i.test(cameraText) ? "左腕"
+        : /wrist_right|right[ -]wrist/i.test(cameraText) ? "右腕"
+        : /chest/i.test(cameraText) ? "胸部"
+        : /wrist camera|\bwrist view\b/i.test(cameraText) ? "腕部"
+        : /main camera|robot0_robotview/i.test(cameraText) ? "主相机" : "";
+      const name = camera || `图片 ${images.length + 1}`;
+      const label = [name, adjacentPhase || (camera ? phase : initialPhase)].filter(Boolean).join(" · ");
+      images.push({ url: inlineImage(url) ? url : null, label });
+      adjacentText = adjacentPhase = "";
+    }
+  }
+  return { images, videos };
+}
+
+function appendRequestOverview(parent, messages, purpose) {
+  if (!messages.length) return;
+  const overview = node("div", "request-overview");
+  const { images, videos } = requestMedia(messages, purpose);
+  const mediaLabel = videos ? ` · ${videos} 段视频` : images.length ? "" : " · 纯文本";
+  overview.append(node("p", "request-media-count", `${images.length} 张图片${mediaLabel}`));
+  if (images.length) {
+    const gallery = node("div", "request-gallery");
+    gallery.setAttribute("role", "group");
+    gallery.setAttribute("aria-label", "随请求发送的图片");
+    for (const { url, label } of images) {
+      const thumbnail = url ? imageButton(url, label) : node("div", "request-image-unavailable", "图片未内嵌");
+      thumbnail.classList.add("request-image");
+      thumbnail.append(node("span", "request-image-label", label));
+      gallery.append(thumbnail);
+    }
+    overview.append(gallery);
+  }
+  for (const [label, text] of requestSummary(messages, purpose)) {
+    const row = node("p", "request-excerpt");
+    row.append(node("span", "request-excerpt-label", label), document.createTextNode(text));
+    overview.append(row);
+  }
+  parent.append(overview);
+}
+
+function requestDetails(messages) {
+  if (!messages.length) return null;
   const details = node("details");
   details.append(node("summary", "", "查看完整提示与图片"));
   details.addEventListener("toggle", () => {
@@ -302,7 +396,7 @@ function renderAsset(parent, path, runId, mediaLabel) {
   }
 }
 
-function renderEvent(event, runId, model, label, round) {
+function renderEvent(event, runId, model, label, round, messages = []) {
   const request = event.type === "request";
   const reply = event.type === "reply";
   const kind = request ? "request" : reply ? "reply" : "note";
@@ -329,11 +423,10 @@ function renderEvent(event, runId, model, label, round) {
   const bubble = node("div", "event-bubble");
   const text = ["API request", "API response"].includes(event.text) ? "" : event.text ?? "";
   if (request) {
-    const preview = model === "qwen" && round > 1 ? "" : promptPreview(event.body);
-    if (preview) bubble.append(node("p", "event-text", preview));
-    const details = requestDetails(event.body);
+    appendRequestOverview(bubble, messages, label);
+    const details = requestDetails(messages);
     if (details) bubble.append(details);
-    if (text && (!details || text !== preview)) {
+    if (text) {
       if (text.length > 240) {
         const details = node("details");
         details.append(node("summary", "", event.status === "reconstructed" ? "查看还原请求" : "查看完整消息"),
@@ -378,7 +471,8 @@ function appendQwenDelta(exchange, event, runId) {
   const content = typeof event.content === "string" ? event.content : "";
   if (!exchange || exchange.finished || (!reasoning && !content)) return;
   if (!exchange.draft) {
-    const card = renderEvent({ type: "reply" }, runId, "qwen", "生成中", exchange.round);
+    const label = exchange.purpose ? `${exchange.purpose} · 生成中` : "生成中";
+    const card = renderEvent({ type: "reply" }, runId, "qwen", label, exchange.round);
     card.classList.add("event-streaming");
     card.setAttribute("aria-live", "off");
     const thought = node("details", "reasoning stream-reasoning");
@@ -446,15 +540,17 @@ function appendEvent(event, runId) {
     if (model === "qwen") appendQwenDelta(matching, event, runId);
     return;
   }
-  const purpose = event.type === "request" ? requestPurpose(event.body, model) : matching?.purpose;
+  const request = event.type === "request";
+  const messages = request ? requestMessages(event.body) : [];
+  const purpose = request ? requestPurpose(event, model, messages) : matching?.purpose;
   const annotated = Number.isInteger(event.turn) && event.turn >= 0;
-  const startsRound = model === "qwen" && event.type === "request" && purpose !== "连通检查";
+  const startsRound = request && model === "qwen" && purpose === "编写代码";
   if (annotated) currentRound = event.turn + 1;
   else if (startsRound) currentRound += 1;
   const round = matching?.round ?? currentRound;
   const label = purpose || event.title || ({ request: "输入", reply: model === "qwen" ? "生成结果" : "观察结果",
     frame: "相机画面", note: "执行反馈", finish: "运行结束" })[event.type] || "运行记录";
-  const card = renderEvent(event, runId, model, label === "TRON2" ? "执行反馈" : label, round);
+  const card = renderEvent(event, runId, model, label === "TRON2" ? "执行反馈" : label, round, messages);
   if (event.type === "reply" && matching) {
     const failed = Number(event.status) >= 400 || ["network_error", "stream_error"].includes(event.status);
     matching.state.textContent = statuses[event.status] || (failed ? "请求失败" : "已收到回复");

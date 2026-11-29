@@ -100,6 +100,15 @@ h2 { margin: 0; font-size: 1.06rem; font-weight: 680; }
 .event-request { flex-direction: row-reverse; margin-inline-start: clamp(25px, 10%, 75px); }
 .event-request .event-head { justify-content: flex-end; }
 .event-request .event-bubble { border-radius: 12px 4px 12px 12px; background: color-mix(in srgb, var(--tone) 9%, var(--raised)); }
+.request-overview { display: grid; gap: 7px; }
+.request-media-count { margin: 0; color: var(--muted); font-size: .77rem; }
+.request-gallery { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin-bottom: 2px; }
+.request-image { display: grid; flex: 0 1 100px; min-width: 0; gap: 3px; text-align: start; }
+.request-image .asset-image { width: 100%; }
+.request-image-label { color: var(--ink); font-size: .72rem; overflow-wrap: anywhere; }
+.request-image-unavailable { color: var(--muted); font-size: .72rem; }
+.request-excerpt { margin: 0; color: var(--ink); font-size: .85rem; overflow-wrap: anywhere; }
+.request-excerpt-label { display: inline-block; margin-inline-end: .55em; color: var(--tone); font-size: .76rem; font-weight: 650; }
 .event-note { margin-inline-end: clamp(0px, 5%, 42px); }
 .event-note .event-bubble { border-color: #383a45; background: #1e1f25; }
 .event-note .event-bubble[data-outcome="warning"] { border-color: #6c5537; }

@@ -4,9 +4,11 @@ set -euo pipefail
 gpu_request=${1:-auto}
 startup_seconds=${CAPX_A800_STARTUP_SECONDS:-480}
 max_model_len=${CAPX_A800_MAX_MODEL_LEN:-32768}
-if (( $# > 2 )) || [[ $gpu_request != auto && ! $gpu_request =~ ^[0-9]+$ ]] ||
+image_limit=${3:-2}
+if (( $# > 3 )) || [[ $gpu_request != auto && ! $gpu_request =~ ^[0-9]+$ ]] ||
+    [[ $image_limit != 2 && $image_limit != 4 ]] ||
     [[ ! $startup_seconds =~ ^[1-9][0-9]*$ ]] || [[ ! $max_model_len =~ ^[1-9][0-9]*$ ]]; then
-    printf 'Usage: bash start_a800.sh [auto|GPU] [A800_BASE]\n' >&2
+    printf 'Usage: bash start_a800.sh [auto|GPU] [A800_BASE] [2|4]\n' >&2
     exit 2
 fi
 base=$(cd -- "${2:-${CAPX_A800_BASE:-$HOME}}" && pwd -P)
@@ -93,7 +95,7 @@ setsid nohup "$server_env/bin/vllm" serve "$model" \
     --host 127.0.0.1 --port "$port" --served-model-name Qwen/Qwen3.8-27B \
     --dtype bfloat16 --tensor-parallel-size 1 --generation-config vllm \
     --reasoning-parser qwen3 --default-chat-template-kwargs '{"enable_thinking":false}' \
-    --limit-mm-per-prompt '{"image":{"count":2,"width":640,"height":480},"video":0}' \
+    --limit-mm-per-prompt "{\"image\":{\"count\":$image_limit,\"width\":640,\"height\":480},\"video\":0}" \
     --speculative-config '{"method":"mtp","num_speculative_tokens":1}' \
     --gpu-memory-utilization 0.83 --max-model-len "$max_model_len" --max-num-seqs 2 \
     >"$run_dir/server.log" 2>&1 </dev/null &

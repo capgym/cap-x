@@ -12,13 +12,18 @@ runtime_overrides.install()
 from scripts import run_tron2_model
 
 
-def evaluate_with_dashboard(cli, model_url, vdm_url):
+def evaluate_rgbd(cli, model_url, vdm_url):
+    os.environ["CAPX_TRON2_CODING_URL"] = model_url
+    if "TRON2_DASHBOARD_EVENTS" not in os.environ:
+        return stock_evaluate(cli, model_url, vdm_url)
+
     from capx.envs.simulators.tron2_cube_lift import Tron2CubeLiftLowLevel
     from dashboard_instrumentation import install_dashboard_tracing
 
     args = SimpleNamespace(
         server_url=model_url,
         visual_differencing_model_server_url=vdm_url,
+        visual_differencing_model=cli.vdm_model or cli.model,
         api_key=os.getenv("TRON2_MODEL_API_KEY"),
         visual_differencing_model_api_key=os.getenv("TRON2_VDM_API_KEY"),
     )
@@ -97,8 +102,7 @@ def main() -> int:
         profiles[tier] = os.path.relpath(path, Path.cwd() / "env_configs/tron2")
     run_tron2_model._PROFILES = profiles
     run_tron2_model._run_recorded_trial = record_trial(run_tron2_model._run_recorded_trial)
-    if "TRON2_DASHBOARD_EVENTS" in os.environ:
-        run_tron2_model._evaluate = evaluate_with_dashboard
+    run_tron2_model._evaluate = evaluate_rgbd
     return run_tron2_model.main()
 
 
