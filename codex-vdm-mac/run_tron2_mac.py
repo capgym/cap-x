@@ -37,7 +37,8 @@ MODEL = "Qwen/Qwen3.8-27B"
 VDM_MODEL = "openai/codex-cli-vdm"
 BUNDLED_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 EVENT_PREFIX = "CAPX_EVENT\t"
-CONDITIONS = tuple(f"{variant}:{tier}" for variant in ("v1", "v2") for tier in ("M1", "M2", "M3"))
+TIERS = ("M1", "M2", "M3")
+CONDITIONS = TIERS + tuple(f"{variant}:{tier}" for variant in ("v1", "v2") for tier in TIERS)
 TASKS = ("cube-lift", "cube-stack")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 HTTP = build_opener(ProxyHandler({}))
@@ -344,7 +345,7 @@ def update_episode(root, manifest, lock, episode, **values):
 
 
 def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, *, vdm_model, source_provenance,
-                reuse_verified_vision, manifest_lock, stop=None):
+                reuse_verified_vision, manifest_lock, wait_for_gpu=False, stop=None):
     old = episode.get("active_attempt")
     if old:
         remote_old = PurePosixPath(manifest["remote_root"]) / old
@@ -378,6 +379,8 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
         command.extend(["--vdm-model", vdm_model])
     if reuse_verified_vision:
         command.append("--reuse-verified-vision")
+    if wait_for_gpu:
+        command.append("--wait-for-gpu")
     print(f"{episode['id']} · attempt {index}", flush=True)
     process = subprocess.Popen(sim.command(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                start_new_session=True)
@@ -445,13 +448,16 @@ def main():
     identifier = parser.add_mutually_exclusive_group()
     identifier.add_argument("--run-id")
     identifier.add_argument("--resume", metavar="RUN_ID")
-    parser.add_argument("--conditions", nargs="+", choices=CONDITIONS)
+    parser.add_argument("--conditions", nargs="+", choices=CONDITIONS,
+                        help="M1, M2 and M3 are shorthand for their v2 conditions.")
     parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--max-code-blocks", type=int)
     parser.add_argument("--task", choices=TASKS, help="Evaluation task for a new run. Defaults to cube-lift.")
     parser.add_argument("--vdm-backend", choices=("codex", "qwen"),
                         help="M3 visual differencing backend for a new run. Defaults to codex.")
     simulation_gpus = parser.add_mutually_exclusive_group()
+    simulation_gpus.add_argument("--workers", type=int, metavar="N",
+                                 help="Run up to N episodes on automatically selected idle 4090w GPUs. Defaults to 1.")
     simulation_gpus.add_argument("--sim-gpu", help="Run serially on this GPU or auto-select one.")
     simulation_gpus.add_argument("--sim-gpus", nargs=2, type=int, metavar=("GPU1", "GPU2"),
                                  help="Run up to two episodes concurrently on these distinct 4090w GPUs.")
@@ -469,6 +475,8 @@ def main():
     seeds = args.seeds if args.seeds is not None else [4]
     if budgets < 1 or min(seeds) < 0 or len(set(seeds)) != len(seeds):
         parser.error("Use positive code block budgets and distinct nonnegative seeds.")
+    if args.workers is not None and args.workers < 1:
+        parser.error("--workers requires a positive number of parallel episodes.")
     if args.resume and any(value is not None for value in (
         args.conditions, args.seeds, args.max_code_blocks, args.task, args.vdm_backend,
     )):
@@ -501,9 +509,12 @@ def main():
             "runtime": str(base / "tron2-route2-runtime"), "blocks": budgets, "jitter": 0.02,
             "sim_host": args.sim_host, "a800_host": args.a800_host,
             "a800_base": str(args.a800_base) if args.a800_base is not None else None,
-            "task": args.task or "cube-lift", "sim_gpus": args.sim_gpus, "vdm_backend": args.vdm_backend or "codex",
+            "task": args.task or "cube-lift", "vdm_backend": args.vdm_backend or "codex",
+            "workers": args.workers, "sim_gpu": args.sim_gpu, "sim_gpus": args.sim_gpus,
         }, "episodes": []}
-        for condition in dict.fromkeys(args.conditions or ["v1:M3"]):
+        conditions = (f"v2:{condition}" if condition in TIERS else condition
+                      for condition in args.conditions or ["v1:M3"])
+        for condition in dict.fromkeys(conditions):
             variant, tier = condition.split(":")
             for seed in seeds:
                 manifest["episodes"].append({
@@ -519,10 +530,12 @@ def main():
         manifest = read_json(root / "manifest.json")
         if args.a800_base is None and (saved_base := manifest["settings"].get("a800_base")):
             args.a800_base = PurePosixPath(saved_base)
-        if args.sim_gpu is None:
-            if args.sim_gpus is None:
-                args.sim_gpus = manifest["settings"].get("sim_gpus")
-            args.sim_gpu = "auto"
+        if args.workers is None and args.sim_gpu is None and args.sim_gpus is None:
+            settings = manifest["settings"]
+            args.workers = settings.get("workers")
+            args.sim_gpu = settings.get("sim_gpu")
+            args.sim_gpus = settings.get("sim_gpus")
+        args.sim_gpu = args.sim_gpu or "auto"
         run(root, manifest, args)
     return int(any(episode["state"] != "complete" for episode in manifest["episodes"]))
 
@@ -570,6 +583,8 @@ def run(root, manifest, args):
         write_report(root, manifest)
         print("All episodes have archived results and videos. No remote work started.", flush=True)
         return
+    workers = args.workers or 1
+    parallel_gpus = args.sim_gpus or (["auto"] * min(workers, len(pending)) if workers > 1 else [])
     try:
         tiers = {row["tier"] for row in pending}
         vdm_backend = manifest["settings"].get("vdm_backend", "codex")
@@ -601,21 +616,21 @@ def run(root, manifest, args):
                 return run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu,
                                    vdm_model=vdm_model, source_provenance=source_provenance,
                                    reuse_verified_vision=endpoint in verified_vision,
-                                   manifest_lock=manifest_lock, stop=stop)
+                                   manifest_lock=manifest_lock, wait_for_gpu=args.workers is not None, stop=stop)
 
             def report(episode):
                 with manifest_lock:
                     write_report(root, manifest)
                 print(f"  {episode['state']} · {episode_url(args.dashboard_port, root, episode)}", flush=True)
 
-            preflight_tiers = tiers if args.sim_gpus else tiers & shared_vision_tiers
+            preflight_tiers = tiers if parallel_gpus else tiers & shared_vision_tiers
             for tier, (endpoint, _) in vision_endpoints.items():
                 if tier in preflight_tiers:
                     verify_vision(sim, manifest, endpoint, token if tier == "M3" else None,
                                   image_count=image_limit if tier in shared_vision_tiers else 1)
                     verified_vision.add(endpoint)
-            if args.sim_gpus:
-                run_parallel(pending, args.sim_gpus, launch, report)
+            if parallel_gpus:
+                run_parallel(pending, parallel_gpus, launch, report)
             else:
                 for episode in pending:
                     endpoint, role = vision_endpoints.get(episode["tier"], (None, None))

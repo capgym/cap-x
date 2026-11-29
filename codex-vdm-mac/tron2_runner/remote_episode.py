@@ -10,12 +10,12 @@ import select
 import signal
 import subprocess
 import sys
-import time
 
 
 PREFIX = "CAPX_EVENT\t"
 CODEX_VDM_MODEL = "openai/codex-cli-vdm"
 ACTION_LOG_MARKERS = ("[TRON2", "Code block", "budget_exhausted", "Traceback")
+GPU_POLL_INTERVAL_S = 2.0
 
 
 def complete_lines(stream):
@@ -38,22 +38,76 @@ def forward(events, log):
                 print(PREFIX + json.dumps(event), flush=True)
 
 
+def check_connection(timeout_s):
+    # The launcher keeps stdin open for the whole attempt and closes it to cancel.
+    if select.select([sys.stdin], [], [], timeout_s)[0] and not os.read(sys.stdin.fileno(), 4096):
+        raise KeyboardInterrupt
+
+
+def nvidia_smi(*options):
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", *options, "--format=csv,noheader,nounits"],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+    except FileNotFoundError as error:
+        raise RuntimeError("nvidia-smi is unavailable on the simulation host.") from error
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("nvidia-smi timed out while checking simulation GPUs.") from error
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or f"exit status {error.returncode}").strip()
+        raise RuntimeError(f"nvidia-smi failed while checking simulation GPUs: {detail}") from error
+    return result.stdout.strip()
+
+
+def idle_gpu_indices(*options):
+    rows = nvidia_smi(*options, "--query-gpu=index,memory.used,utilization.gpu").splitlines()
+    if not rows:
+        raise RuntimeError("nvidia-smi found no simulation GPUs.")
+    try:
+        stats = [tuple(map(int, row.split(","))) for row in rows]
+        return [gpu for gpu, memory, utilization in stats if memory <= 256 and utilization == 0]
+    except ValueError as error:
+        raise RuntimeError("nvidia-smi returned invalid simulation GPU usage statistics.") from error
+
+
 @contextmanager
-def reserve_gpu(selection, runtime):
-    rows = subprocess.check_output([
-        "nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu", "--format=csv,noheader,nounits",
-    ], text=True)
-    for row in rows.splitlines():
-        gpu, memory, utilization = (int(value) for value in row.split(","))
-        if (selection == "auto" or gpu == int(selection)) and memory <= 256 and utilization == 0:
+def reserve_gpu(selection, runtime, *, wait_for_gpu=False):
+    announced = False
+    requested = None if selection == "auto" else int(selection)
+    while True:
+        if wait_for_gpu:
+            check_connection(0)
+        for gpu in idle_gpu_indices():
+            if requested is not None and gpu != requested:
+                continue
             with (runtime / f".simulation-gpu-{gpu}.lock").open("a") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
+                if wait_for_gpu:
+                    options = ("-i", str(gpu))
+                    # Recheck the card under the lease just before starting the trial.
+                    # An inactive compute process can report zero GPU utilization.
+                    if not idle_gpu_indices(*options) or nvidia_smi(*options, "--query-compute-apps=pid"):
+                        continue
+                    check_connection(0)
                 yield str(gpu)
                 return
-    raise RuntimeError("No idle simulation GPU matches the selection. Resume this run when a card is free.")
+        if not wait_for_gpu:
+            raise RuntimeError("No idle simulation GPU matches the selection. Resume this run when a card is free.")
+        if not announced:
+            print("Waiting for an idle simulation GPU.", flush=True)
+            announced = True
+        check_connection(GPU_POLL_INTERVAL_S)
+
+
+def read_vdm_token():
+    line = sys.stdin.buffer.readline()
+    if not line:
+        raise KeyboardInterrupt
+    return line.decode().rstrip("\n")
 
 
 def terminate(process):
@@ -75,7 +129,9 @@ def run(args):
     log = None
     leases = ExitStack()
     try:
-        gpu = leases.enter_context(reserve_gpu(args.gpu, args.runtime))
+        needs_vdm_token = args.tier == "M3" and args.vdm_model == CODEX_VDM_MODEL
+        vdm_token = read_vdm_token() if needs_vdm_token else None
+        gpu = leases.enter_context(reserve_gpu(args.gpu, args.runtime, wait_for_gpu=args.wait_for_gpu))
         status["gpu"] = gpu
         runner = Path(__file__).resolve().parent
         event_path = attempt / "dashboard-events.log"
@@ -86,8 +142,8 @@ def run(args):
         env.pop("TRON2_MODEL_API_KEY", None)
         env.pop("TRON2_VDM_API_KEY", None)
         env.pop("CAPX_TRON2_CGN_CANDIDATES", None)
-        if args.tier == "M3" and args.vdm_model == CODEX_VDM_MODEL:
-            env["TRON2_VDM_API_KEY"] = sys.stdin.buffer.readline().decode().rstrip("\n")
+        if vdm_token is not None:
+            env["TRON2_VDM_API_KEY"] = vdm_token
         env.update(
             TRON2_DASHBOARD_EVENTS=str(event_path),
             TRON2_PYTHON=str(runner / "run_python"), TRON2_SDK_DIR=str(args.runtime / "sdk"),
@@ -124,9 +180,7 @@ def run(args):
                 if log is None and tabletop.is_file():
                     log = tabletop.open(encoding="utf-8", errors="replace")
                 forward(events, log)
-                # Disconnects close this pipe. Stop this attempt even if the Mac is gone.
-                if select.select([sys.stdin], [], [], 0.25)[0] and not os.read(sys.stdin.fileno(), 4096):
-                    raise KeyboardInterrupt
+                check_connection(0.25)
             forward(events, log)
             status["exit_code"] = process.returncode
     except KeyboardInterrupt:
@@ -162,7 +216,10 @@ def main():
     parser.add_argument("--task", choices=("cube-lift", "cube-stack"), default="cube-lift")
     parser.add_argument("--vdm-model", default=CODEX_VDM_MODEL)
     parser.add_argument("--reuse-verified-vision", action="store_true")
+    parser.add_argument("--wait-for-gpu", action="store_true", help="Wait for an idle GPU with --gpu auto.")
     args = parser.parse_args()
+    if args.wait_for_gpu and args.gpu != "auto":
+        parser.error("--wait-for-gpu requires --gpu auto.")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     signal.signal(signal.SIGHUP, signal.default_int_handler)
     args.attempt.parent.mkdir(parents=True, exist_ok=True)
