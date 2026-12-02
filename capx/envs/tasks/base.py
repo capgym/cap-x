@@ -151,7 +151,7 @@ class CodeExecutionEnvBase(Env):
         return f"{self._task_prompt}\nAPIs:\n" + "\n".join(docs)
 
     def _exec_user_code(self, code: str) -> dict[str, Any]:
-        obs = self._get_observation()
+        obs = self._get_agent_observation(self._get_observation())
         # Update dynamic obs while retaining previously defined variables
         self._exec_globals["obs"] = obs
         self._exec_globals["env"] = self.low_level_env
@@ -235,6 +235,16 @@ class CodeExecutionEnvBase(Env):
         obs.update({"full_prompt": self._full_prompt})
         return obs
 
+    def _get_agent_observation(self, obs: dict[str, Any]) -> dict[str, Any]:
+        if self.cfg.privileged:
+            return obs
+        filtered = obs
+        for api in self._apis.values():
+            filtered = api.filter_observation(filtered)
+        if filtered is obs:
+            return obs
+        return {**filtered, "full_prompt": obs["full_prompt"]}
+
     # ---- Public facing methods ----
     # Public facing methods that should be consistent for all environments
     def reset(
@@ -256,7 +266,7 @@ class CodeExecutionEnvBase(Env):
         obs.update(self._get_observation())
         # Reinitialize globals for a fresh episode and prime INPUTS with the reset observation
         self._init_exec_globals()
-        self._exec_globals["INPUTS"] = obs
+        self._exec_globals["INPUTS"] = self._get_agent_observation(obs)
         info.update({"task_prompt": self._task_prompt})
         return obs, info
 

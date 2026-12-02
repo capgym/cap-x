@@ -50,6 +50,10 @@ class ApiBase(ABC):
         """Enable or disable web UI execution logging for this API instance."""
         self._webui_enabled = enabled
 
+    def filter_observation(self, observation: dict[str, Any]) -> dict[str, Any]:
+        """Select the observation fields available to generated code."""
+        return observation
+
     def _log_step(
         self,
         tool_name: str,

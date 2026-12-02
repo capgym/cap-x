@@ -33,7 +33,7 @@ from capx.integrations.vision.owlvit import init_owlvit
 from capx.integrations.motion.pyroki_context import get_pyroki_context  # type: ignore
 from capx.integrations.vision.sam2 import init_sam2
 from capx.integrations.vision.sam3 import init_sam3, init_sam3_point_prompt
-from capx.utils.camera_utils import obs_get_rgb
+from capx.utils.camera_utils import obs_get_rgb, select_rgbd_camera
 from capx.utils.depth_utils import depth_color_to_pointcloud, depth_to_pointcloud, depth_to_rgb
 from capx.utils.visualization_utils import (
     draw_molmo_point,
@@ -138,15 +138,26 @@ class FrankaControlApiReduced(ApiBase):
                 - ["robot0_robotview"]["images"]["depth"]: Current depth camera image as a numpy array of shape (H, W), dtype float32.
                 - ["robot0_robotview"]["intrinsics"]: Camera intrinsic matrix as a numpy array of shape (3, 3), dtype float64.
                 - ["robot0_robotview"]["pose_mat"]: Camera extrinsic matrix as a numpy array of shape (4, 4), dtype float64.
+                - ["robot0_robotview"]["pose"]: Camera position and quaternion (XYZ, WXYZ), when available.
+                - ["agentview"]: Bimanual scene camera, exposed in the same RGB-D format when available.
+                - ["robot_joint_pos"], ["robot_cartesian_pos"]: Robot joint and gripper state, when available.
+                - ["robot0_cartesian_pos"], ["robot1_cartesian_pos"]: Bimanual gripper poses, when available.
         """
         self._log_step("get_observation", "Capturing camera observation …")
-        obs = self._env.get_observation()
-        obs["robot0_robotview"]["images"]["depth"] = obs["robot0_robotview"]["images"]["depth"].squeeze(-1)
+        obs = self.filter_observation(self._env.get_observation())
         self._log_step_update(images=obs["robot0_robotview"]["images"]["rgb"])
         return obs
 
-    # - ["robot_joint_pos"]: Current joint positions of the robot (including gripper as the last element) as a numpy array of shape (8,), dtype float64.
-    # - ["robot_cartesian_pose_wxyz_xyz"]: Current Cartesian pose (quaternion wxyz, then position xyz) of the robot (including gripper as the last element) as a numpy array of shape (8,), dtype float64.
+    def filter_observation(self, raw: dict[str, Any]) -> dict[str, Any]:
+        cameras = {
+            key: select_rgbd_camera(raw[key], squeeze_depth=True)
+            for key in ("robot0_robotview", "agentview")
+            if key in raw
+        }
+        robot_state_keys = (
+            "robot_joint_pos", "robot_cartesian_pos", "robot0_cartesian_pos", "robot1_cartesian_pos",
+        )
+        return {**cameras, **{key: raw[key] for key in robot_state_keys if key in raw}}
 
     # --------------------------------------------------------------------- #
     # Vision models: OWL-ViT detection + SAM2 segmentation (use_sam3=False)
