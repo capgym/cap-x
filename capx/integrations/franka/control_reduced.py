@@ -49,6 +49,8 @@ class FrankaControlApiReduced(ApiBase):
     Robot control helpers for Franka.
     """
 
+    expose_backend_to_agent = False
+
     def __init__(
         self,
         env: BaseEnv,

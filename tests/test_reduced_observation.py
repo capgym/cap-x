@@ -57,6 +57,7 @@ def test_generated_code_only_receives_public_observation(
     env.reset(seed=1)
 
     result = env._exec_user_code(
+        "assert 'env' not in globals() and 'APIS' not in globals()\n"
         "RESULT = (get_observation(), obs, INPUTS)"
     )
     assert result["ok"], result["stderr"]

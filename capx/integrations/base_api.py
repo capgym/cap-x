@@ -42,6 +42,8 @@ class ApiBase(ABC):
             ...
     """
 
+    expose_backend_to_agent = True
+
     def __init__(self, env: BaseEnv) -> None:
         self._env = env
         self._webui_enabled: bool = False

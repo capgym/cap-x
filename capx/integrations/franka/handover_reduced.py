@@ -21,6 +21,7 @@ class FrankaHandoverApiReduced(ApiBase):
     """
 
     _TCP_OFFSET = np.array([0.0, 0.0, -0.107], dtype=np.float64)
+    expose_backend_to_agent = False
 
     def __init__(self, env: BaseEnv, tcp_offset: list[float] | None = [0.0, 0.0, -0.107]) -> None:
         super().__init__(env)
