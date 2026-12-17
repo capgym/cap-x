@@ -48,6 +48,10 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 uv sync
 ```
 
+The repository’s `.python-version` selects Python 3.10 for the base environment.
+Check the interpreter with `uv run --no-sync python --version`. If uv cannot find
+Python 3.10, run `uv python install 3.10` followed by `uv sync --python 3.10`.
+
 ### Simulator-specific setup
 
 Pick **one** simulator family to install, as Robosuite (1.5.0) and LIBERO (`robosuite==1.4.0`) would be in conflict.
