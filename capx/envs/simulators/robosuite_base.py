@@ -131,12 +131,8 @@ class RobosuiteBaseEnv(BaseEnv):
     def _do_robosuite_step(self, action: np.ndarray) -> None:
         """Step robosuite with the given action.
 
-        Camera observables are never refreshed here: they are rendered on demand
-        by get_observation(force_update=True). Gating them on ``_record_frames``
-        (as this used to) meant that with video recording off, perception saw the
-        RGB-D from reset() for the whole episode and grasped stale poses -- i.e.
-        --record-video silently changed task outcomes. viser debug views still
-        need a live render, so they keep the full step.
+        Observation reads refresh RGB-D on demand. Video capture renders its
+        own frames, so only the live Viser view needs a full step here.
         """
         sliced = action[:self._ACTION_SLICE] if self._ACTION_SLICE != 0 else action
         if hasattr(self, "viser_server"):

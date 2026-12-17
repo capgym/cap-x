@@ -166,10 +166,7 @@ class FrankaRobosuiteSpillWipeLowLevel(RobosuiteBaseEnv):
 
     def get_observation(self) -> dict[str, Any]:
         """Get observation in FrankaPickPlaceLowLevel format."""
-        # force_update=True: camera observables are otherwise only refreshed by the
-        # occasional full robosuite step, which used to be gated on video recording.
-        # Without it, perception (SAM3/GraspNet) reuses the RGB-D from reset() and
-        # grasps stale object poses. See _do_robosuite_step in robosuite_base.py.
+        # Simulation steps can skip rendering. Read RGB-D from the current scene.
         robosuite_obs = self.robosuite_env._get_observations(force_update=True)
 
         self._process_camera_observations(robosuite_obs)
