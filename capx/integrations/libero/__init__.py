@@ -16,11 +16,13 @@ class LiberoHandle:
     task_language: str
     init_states: Any
 
-    def reset(self, seed: int | None = None) -> tuple[Any, dict[str, Any]]:
+    def reset(self, seed: int | None = None, *, trial_id: int | None = None) -> tuple[Any, dict[str, Any]]:
         self.env.seed(seed)
         obs = self.env.reset()
-        if self.init_states is not None:
-            self.env.set_init_state(self.init_states[0])
+        if self.init_states is not None and len(self.init_states):
+            # Trial IDs start at one. Other callers use the first saved state.
+            index = 0 if trial_id is None else (trial_id - 1) % len(self.init_states)
+            obs = self.env.set_init_state(self.init_states[index])
         return obs, {}
 
     def step(self, action: list[float]) -> tuple[Any, float, bool, dict[str, Any]]:
