@@ -44,11 +44,13 @@ git submodule update --init --recursive
 # Install uv (if not present)
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-uv python install 3.10 && uv venv -p 3.10
-
 # Base install
 uv sync
 ```
+
+The repository’s `.python-version` selects Python 3.10 for the base environment.
+Check the interpreter with `uv run --no-sync python --version`. If uv cannot find
+Python 3.10, run `uv python install 3.10` followed by `uv sync --python 3.10`.
 
 ### Simulator-specific setup
 
