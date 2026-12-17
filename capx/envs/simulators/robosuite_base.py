@@ -129,10 +129,13 @@ class RobosuiteBaseEnv(BaseEnv):
         return action
 
     def _do_robosuite_step(self, action: np.ndarray) -> None:
-        """Step robosuite with the given action, handling render skipping."""
+        """Step robosuite with the given action.
+
+        Observation reads refresh RGB-D on demand. Video capture renders its
+        own frames, so only the live Viser view needs a full step here.
+        """
         sliced = action[:self._ACTION_SLICE] if self._ACTION_SLICE != 0 else action
-        need_render = (self._record_frames and self._sim_step_count % self._subsample_rate == 0) or hasattr(self, "viser_server")
-        if need_render:
+        if hasattr(self, "viser_server"):
             self.robosuite_env.step(sliced)
         else:
             self.robosuite_env.step(sliced, skip_render_images=True)

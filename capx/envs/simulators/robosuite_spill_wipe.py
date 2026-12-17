@@ -166,7 +166,8 @@ class FrankaRobosuiteSpillWipeLowLevel(RobosuiteBaseEnv):
 
     def get_observation(self) -> dict[str, Any]:
         """Get observation in FrankaPickPlaceLowLevel format."""
-        robosuite_obs = self.robosuite_env._get_observations()
+        # Simulation steps can skip rendering. Read RGB-D from the current scene.
+        robosuite_obs = self.robosuite_env._get_observations(force_update=True)
 
         self._process_camera_observations(robosuite_obs)
 
