@@ -153,27 +153,12 @@ class FrankaLiberoEnv(BaseEnv):
             # NOTE: currently not used
             self._rng = np.random.default_rng(seed)
 
-        # We call handle.reset, but then we might want to override the init state
-        libero_obs, libero_info = self.handle.reset(seed=seed)
-        
-        # Override the init state based on the seed (which corresponds to trial ID)
-        if self.handle.init_states is not None and len(self.handle.init_states) > 0:
-            if seed is not None:
-                # Assuming seed is the trial number (1-based)
-                state_idx = (seed - 1) % len(self.handle.init_states)
-                self.handle.env.set_init_state(self.handle.init_states[state_idx])
-                # Reset simulation again to apply the new init state
-                libero_obs = self.handle.env.reset()
-                libero_info = {}
-
-        self._current_obs = libero_obs
-        self._current_info = libero_info
-
+        self._current_obs, self._current_info = self.handle.reset(seed=seed, trial_id=seed)
         self._step_count = 0
         self._sim_step_count = 0
 
         self._current_joints = self.handle.env.sim.data.qpos[:7].copy()
-        self.home_joint_position = np.array(libero_obs["robot0_joint_pos"], dtype=np.float64)
+        self.home_joint_position = np.array(self._current_obs["robot0_joint_pos"], dtype=np.float64)
         self._gripper_fraction = 1.0
 
         # Post-reset settling: let physics stabilize (objects drop, joints settle).
