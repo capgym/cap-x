@@ -56,3 +56,19 @@ def test_cli_uses_filtered_context_without_changing_the_code_prompt(monkeypatch)
         f"{prompt}\n\nThe initial state of the environment is described as follows:\n"
         "The drawer is closed."
     )
+
+
+def test_builtin_cube_stack_prompt_keeps_goal_and_rules():
+    from capx.envs.tasks.franka.franka_pick_place import PROMPT
+
+    context = _get_vdm_task_context(PROMPT)
+    assert "only executable python" not in context.lower()
+    assert "Goal:" in context
+    assert "place_z =" in context
+    assert _get_vdm_task_context(context) == context
+
+
+def test_api_reference_is_not_filtered_like_task_instructions():
+    reference = "\nAPIs:\nWrite ONLY executable Python code in the callback.\n"
+    prompt = "Lift the cube.\nWrite ONLY executable Python code." + reference
+    assert _get_vdm_task_context(prompt) == "Lift the cube.\n" + reference
