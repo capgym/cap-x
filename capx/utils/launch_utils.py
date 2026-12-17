@@ -322,6 +322,20 @@ def _parse_multi_turn_decision(content: str) -> tuple[str, str | None]:
         return "finish", content
 
 
+def _get_vdm_task_context(prompt_text: str) -> str:
+    """Remove code-only output instructions from the task, retaining the API reference."""
+    task, separator, api_reference = prompt_text.partition("\nAPIs:\n")
+    code_only_prefixes = (
+        "write only executable python code",
+        "you may write python code comments for reasoning but only write the executable python code",
+    )
+    task = "".join(
+        line for line in task.splitlines(keepends=True)
+        if not line.lstrip().lower().startswith(code_only_prefixes)
+    )
+    return task + separator + api_reference
+
+
 def _get_visual_feedback(
     env, use_wrist_camera: bool = False,
 ) -> tuple[str | list[str] | None, Image.Image | list[Image.Image] | None]:

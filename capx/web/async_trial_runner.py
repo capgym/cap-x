@@ -23,6 +23,7 @@ from capx.utils.launch_utils import (
     TrialSummary,
     _build_multi_turn_decision_prompt,
     _extract_code,
+    _get_vdm_task_context,
     _get_visual_feedback,
     _parse_multi_turn_decision,
     _save_trial_artifacts,
@@ -265,9 +266,7 @@ async def run_trial_async(
             )
 
         # Handle image differencing for initial state
-        # Use task_only_prompt if provided, otherwise extract from the full prompt
-        # (matches launch.py behaviour which deep-copies the prompt text)
-        task_description = task_only_prompt or copy.deepcopy(
+        task_description = task_only_prompt or _get_vdm_task_context(
             obs["full_prompt"][-1]["content"][0]["text"]
         )
         if use_img_differencing and initial_visual_feedback_base64:

@@ -39,6 +39,7 @@ from capx.utils.launch_utils import (
     _build_multi_turn_decision_prompt,
     _build_multi_turn_decision_prompt_legacy,
     _extract_code,
+    _get_vdm_task_context,
     _get_visual_feedback,
     _parse_multi_turn_decision,
     _save_trial_artifacts,
@@ -240,7 +241,7 @@ def _capture_initial_visual_feedback(
     initial_base64, initial_img = _get_visual_feedback(env)
     visual_feedback_imgs.append(initial_img)
     visual_feedback_base64_history.append(initial_base64)
-    task_description = copy.deepcopy(obs["full_prompt"][-1]["content"][0]["text"])
+    task_description = _get_vdm_task_context(obs["full_prompt"][-1]["content"][0]["text"])
 
     # Also capture wrist camera image for multiview initial description
     initial_wrist_base64 = None
