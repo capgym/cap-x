@@ -15,6 +15,7 @@ Shankar Sastry<sup>2</sup>, Yuke Zhu<sup>1</sup>, Ken Goldberg<sup>&dagger;,2</s
 
 <sup>&#42;</sup>Equal contribution &ensp; <sup>&dagger;</sup>Equal advising
 
+![CaP-X Web UI showing the task instructions, generated code, and a 3D view of a Franka arm moving a wine bottle](docs/assets/web-ui.gif)
 
 
 ---
