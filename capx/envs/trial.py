@@ -658,7 +658,6 @@ def _run_single_trial(
     if remaining > 0:
         signal.alarm(1000)  # restart fresh 1000s from now
     obs["full_prompt"] = copy.deepcopy(obs["full_prompt"])
-    _patch_libero_goal(env, obs)
 
     if config["record_video"] and hasattr(env, "enable_video_capture"):
         env.enable_video_capture(True, clear=True, wrist_camera=use_wrist)
@@ -958,20 +957,3 @@ def _run_single_trial(
         num_finishes=num_finishes,
         num_code_blocks=num_code_blocks,
     )
-
-
-def _patch_libero_goal(env: CodeExecutionEnvBase, obs: dict[str, Any]) -> None:
-    """Inject the LIBERO task language into the prompt template if applicable."""
-    if not hasattr(env.low_level_env, "handle"):
-        return
-    handle = env.low_level_env.handle
-    if (
-        hasattr(handle, "task_language")
-        and "libero_environment_goal" in obs["full_prompt"][-1]["content"][0]["text"]
-    ):
-        goal = getattr(handle, "task_language")
-        obs["full_prompt"][-1]["content"][0]["text"] = (
-            obs["full_prompt"][-1]["content"][0]["text"].format(
-                libero_environment_goal=goal
-            )
-        )

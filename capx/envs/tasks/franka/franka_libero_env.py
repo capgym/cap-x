@@ -1,4 +1,8 @@
+from copy import deepcopy
+from typing import Any
+
 from capx.envs.tasks.base import CodeExecutionEnvBase
+
 EMPTY_CODE = ""
 
 DEBUG_CODE = """
@@ -452,6 +456,7 @@ else:
         print("Could not find a valid grasp for the bowl.")
 """
 
+
 class FrankaLiberoCodeEnv(CodeExecutionEnvBase):
     """Generic high-level code environment for any LIBERO task.
 
@@ -467,6 +472,18 @@ class FrankaLiberoCodeEnv(CodeExecutionEnvBase):
     # oracle_code = PICK_MILK_PLACE_IN_BASKET_CODE
     # oracle_code = DEBUG_CODE
     # oracle_code = EMPTY_CODE
+
+    def _get_observation(self) -> dict[str, Any]:
+        obs = super()._get_observation()
+        handle = getattr(self.low_level_env, "handle", None)
+        goal = getattr(handle, "task_language", None)
+        text = obs["full_prompt"][-1]["content"][0]["text"]
+        if goal is not None and "{libero_environment_goal}" in text:
+            obs["full_prompt"] = deepcopy(obs["full_prompt"])
+            obs["full_prompt"][-1]["content"][0]["text"] = text.replace(
+                "{libero_environment_goal}", goal
+            )
+        return obs
 
 
 __all__ = ["FrankaLiberoCodeEnv"]
