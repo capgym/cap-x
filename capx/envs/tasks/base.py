@@ -151,11 +151,10 @@ class CodeExecutionEnvBase(Env):
         return f"{self._task_prompt}\nAPIs:\n" + "\n".join(docs)
 
     def _exec_user_code(self, code: str) -> dict[str, Any]:
-        obs = self._get_observation()
+        obs = self._get_agent_observation(self._get_observation())
         # Update dynamic obs while retaining previously defined variables
         self._exec_globals["obs"] = obs
-        self._exec_globals["env"] = self.low_level_env
-        self._exec_globals["APIS"] = self._apis
+        self._expose_agent_backend(self._exec_globals)
         # Ensure API helper functions remain bound/current
         for api in self._apis.values():
             for fn_name, fn in api.functions().items():
@@ -191,18 +190,22 @@ class CodeExecutionEnvBase(Env):
         """
         g: dict[str, Any] = {
             "__name__": "__main__",
-            "env": self.low_level_env,
-            "APIS": self._apis,
             # Populated per-step/reset; keep reference stable across execs
             "INPUTS": {},
             # Users can set and reuse RESULT across steps if desired
             "RESULT": None,
         }
+        self._expose_agent_backend(g)
         # Bind helper functions from APIs into the global namespace for convenience
         for api in self._apis.values():
             for fn_name, fn in api.functions().items():
                 g[fn_name] = fn
         self._exec_globals = g
+
+    def _expose_agent_backend(self, globals_dict: dict[str, Any]) -> None:
+        if self.cfg.privileged or all(api.expose_backend_to_agent for api in self._apis.values()):
+            globals_dict["env"] = self.low_level_env
+            globals_dict["APIS"] = self._apis
 
     def _build_low_level(
         self, src: Env | str, privileged: bool = False, enable_render: bool = True, viser_debug: bool = False
@@ -235,6 +238,16 @@ class CodeExecutionEnvBase(Env):
         obs.update({"full_prompt": self._full_prompt})
         return obs
 
+    def _get_agent_observation(self, obs: dict[str, Any]) -> dict[str, Any]:
+        if self.cfg.privileged:
+            return obs
+        filtered = obs
+        for api in self._apis.values():
+            filtered = api.filter_observation(filtered)
+        if filtered is obs:
+            return obs
+        return {**filtered, "full_prompt": obs["full_prompt"]}
+
     # ---- Public facing methods ----
     # Public facing methods that should be consistent for all environments
     def reset(
@@ -256,7 +269,7 @@ class CodeExecutionEnvBase(Env):
         obs.update(self._get_observation())
         # Reinitialize globals for a fresh episode and prime INPUTS with the reset observation
         self._init_exec_globals()
-        self._exec_globals["INPUTS"] = obs
+        self._exec_globals["INPUTS"] = self._get_agent_observation(obs)
         info.update({"task_prompt": self._task_prompt})
         return obs, info
 

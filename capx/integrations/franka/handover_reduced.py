@@ -10,6 +10,7 @@ from capx.integrations.base_api import ApiBase
 from capx.integrations.vision.owlvit import init_owlvit
 from capx.integrations.motion.pyroki import init_pyroki
 from capx.integrations.vision.sam2 import init_sam2
+from capx.utils.camera_utils import select_rgbd_camera
 
 
 # ------------------------------- Handover API ------------------------------
@@ -20,6 +21,7 @@ class FrankaHandoverApiReduced(ApiBase):
     """
 
     _TCP_OFFSET = np.array([0.0, 0.0, -0.107], dtype=np.float64)
+    expose_backend_to_agent = False
 
     def __init__(self, env: BaseEnv, tcp_offset: list[float] | None = [0.0, 0.0, -0.107]) -> None:
         super().__init__(env)
@@ -59,10 +61,22 @@ class FrankaHandoverApiReduced(ApiBase):
                 - ["agentview"]["images"]["depth"]: Current depth camera image as a numpy array of shape (H, W, 1), dtype float32.
                 - ["agentview"]["intrinsics"]: Camera intrinsic matrix as a numpy array of shape (3, 3), dtype float64.
                 - ["agentview"]["pose_mat"]: Camera extrinsic matrix as a numpy array of shape (4, 4), dtype float64.
+                - ["agentview"]["pose"]: Camera position and quaternion (XYZ, WXYZ), when available.
+                - ["robot0_robotview"]: Alias for the scene camera, when available.
                 - ["robot0_cartesian_pos"]: (7,) array with [x, y, z, w, x, y, z] for arm0 gripper pose in robot0 base frame.
                 - ["robot1_cartesian_pos"]: (7,) array with [x, y, z, w, x, y, z] for arm1 gripper pose in robot0 base frame.
         """
-        return self._env.get_observation()
+        return self.filter_observation(self._env.get_observation())
+
+    def filter_observation(self, raw: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **{
+                key: select_rgbd_camera(raw[key])
+                for key in ("agentview", "robot0_robotview")
+                if key in raw
+            },
+            **{key: raw[key] for key in ("robot0_cartesian_pos", "robot1_cartesian_pos") if key in raw},
+        }
 
     # --------------------------------------------------------------------- #
     # Vision models: OWL-ViT detection + SAM2 segmentation

@@ -42,6 +42,8 @@ class ApiBase(ABC):
             ...
     """
 
+    expose_backend_to_agent = True
+
     def __init__(self, env: BaseEnv) -> None:
         self._env = env
         self._webui_enabled: bool = False
@@ -49,6 +51,10 @@ class ApiBase(ABC):
     def enable_webui(self, enabled: bool = True) -> None:
         """Enable or disable web UI execution logging for this API instance."""
         self._webui_enabled = enabled
+
+    def filter_observation(self, observation: dict[str, Any]) -> dict[str, Any]:
+        """Select the observation fields available to generated code."""
+        return observation
 
     def _log_step(
         self,
