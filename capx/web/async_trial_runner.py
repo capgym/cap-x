@@ -58,6 +58,21 @@ logger = logging.getLogger(__name__)
 MULTITURN_LIMIT = 30
 
 
+def _build_web_followup(
+    history: list[dict[str, Any]],
+    prompt: str,
+    image: str | None,
+    visual_description: str | None,
+) -> list[dict[str, Any]]:
+    turn = _build_multi_turn_decision_prompt(
+        {"full_prompt": [{"role": "user", "content": []}]},
+        prompt,
+        image,
+        visual_description,
+    )
+    return [*history, *turn]
+
+
 @dataclass
 class LaunchArgsCompat:
     """Compatible args structure for _query_model."""
@@ -337,6 +352,7 @@ async def run_trial_async(
         ))
 
         logger.info("Querying model for initial code generation (streaming)")
+        conversation = copy.deepcopy(obs["full_prompt"])
 
         # Use queue for true streaming from thread to async
         chunk_queue: asyncio.Queue = asyncio.Queue()
@@ -347,7 +363,7 @@ async def run_trial_async(
         def stream_to_queue():
             """Run streaming query and put chunks in queue."""
             try:
-                for chunk in _query_model_streaming(args, obs["full_prompt"]):
+                for chunk in _query_model_streaming(args, conversation):
                     # Use the captured loop reference, not get_event_loop()
                     asyncio.run_coroutine_threadsafe(
                         chunk_queue.put(chunk),
@@ -400,6 +416,7 @@ async def run_trial_async(
 
         if not raw_code:
             raise ValueError("Model returned empty response during streaming")
+        conversation.append({"role": "assistant", "content": raw_code})
 
         initial_blocks = _extract_code(raw_code)
         code_blocks.extend(initial_blocks)
@@ -498,7 +515,7 @@ async def run_trial_async(
 
                 exec_timeout = getattr(session, 'execution_timeout', 180)
                 try:
-                    (obs_next, reward, terminated, truncated, info_step), post_step_frame = await asyncio.wait_for(
+                    (_, reward, terminated, truncated, info_step), post_step_frame = await asyncio.wait_for(
                         run_in_env_thread(_step_render_with_interrupt, code),
                         timeout=exec_timeout,
                     )
@@ -540,7 +557,6 @@ async def run_trial_async(
             ))
 
             code_block_idx += 1
-            obs = obs_next
 
             # ====================================================================
             # Multi-turn decision
@@ -683,8 +699,9 @@ async def run_trial_async(
                     model_name=args.model,
                 ))
 
-                multi_turn_decision_prompt = _build_multi_turn_decision_prompt(
-                    obs, complete_multi_turn_prompt, visual_feedback_base64, visual_differencing_feedback
+                multi_turn_decision_prompt = _build_web_followup(
+                    conversation, complete_multi_turn_prompt,
+                    visual_feedback_base64, visual_differencing_feedback,
                 )
 
                 # Stream multi-turn decision
@@ -748,6 +765,7 @@ async def run_trial_async(
                 else:
                     reasoning = mt_reasoning
                     decision, new_code = _parse_multi_turn_decision(mt_content)
+                    conversation = [*multi_turn_decision_prompt, {"role": "assistant", "content": mt_content}]
 
                 if decision == "regenerate":
                     logger.info("Model chose to regenerate code")
