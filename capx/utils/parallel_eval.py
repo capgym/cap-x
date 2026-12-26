@@ -251,7 +251,10 @@ def run_parallel_with_setup(
             compatibility with CUDA + Mujoco setups).
 
     Returns:
-        List of results (one per trial, order may differ from input).
+        Results from trial calls that returned normally. Order may differ from input.
+
+    Raises:
+        RuntimeError: If all parallel workers fail during setup.
     """
     if not trial_ids:
         return []
@@ -288,13 +291,20 @@ def run_parallel_with_setup(
     setup_errors = 0
 
     try:
-        for _ in range(len(trial_ids)):
+        # A worker that fails setup never takes a trial from the shared queue.
+        while len(results) + len(errors) < len(trial_ids):
             status, identifier, data = result_queue.get()
             if status == "success":
                 results.append(data)
             elif status == "setup_error":
                 setup_errors += 1
                 print(f"Worker {identifier} failed during setup: {data}")
+                if setup_errors == num_workers:
+                    # No worker took any work. Drain the IDs and stop sentinels
+                    # so the queue feeder can finish even if its pipe is full.
+                    for _ in range(len(trial_ids) + num_workers):
+                        task_queue.get()
+                    raise RuntimeError(f"All workers failed during setup. Last error: {data}")
             else:
                 errors.append((identifier, data))
                 print(f"Trial {identifier} failed with error: {data}")
