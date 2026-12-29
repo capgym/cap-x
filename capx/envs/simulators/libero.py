@@ -298,8 +298,16 @@ class FrankaLiberoEnv(BaseEnv):
                 self.handle.env.sim.data.xpos[self.base_link_idx],
             ]
         )
-        obj_pos_key = f"{obj_name}_1_pos"
-        obj_quat_key = f"{obj_name}_1_quat"
+        # LIBERO already includes the instance number in names such as butter_2.
+        obj_pos_key = f"{obj_name}_pos"
+        obj_quat_key = f"{obj_name}_quat"
+        if not (
+            obj_name.rpartition("_")[2].isdigit()
+            and obj_pos_key in self._current_obs
+            and obj_quat_key in self._current_obs
+        ):
+            obj_pos_key = f"{obj_name}_1_pos"
+            obj_quat_key = f"{obj_name}_1_quat"
 
         # Try exact match first, then fuzzy match on partial name
         if obj_pos_key not in self._current_obs:
